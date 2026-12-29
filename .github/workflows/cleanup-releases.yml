@@ -1,7 +1,9 @@
 name: "🧹 Cleanup Old Release Assets"
-run-name: "Cleanup [${{ inputs.tag_name }} older than ${{ inputs.older_than_days }}d, dry_run=${{ inputs.dry_run }}]"
+run-name: "Cleanup [${{ inputs.tag_name || 'auto' }}]"
 
 on:
+  schedule:
+    - cron: '0 3 * * 0'
   workflow_dispatch:
     inputs:
       tag_name:
@@ -30,6 +32,7 @@ permissions:
 
 jobs:
   cleanup_assets:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_CLEANUP_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -39,8 +42,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          TAG_NAME: ${{ inputs.tag_name }}
-          OLDER_THAN_DAYS: ${{ inputs.older_than_days }}
-          KEEP_LATEST_N: ${{ inputs.keep_latest_n }}
-          DRY_RUN: ${{ inputs.dry_run }}
-        run: ./scripts/cleanup_releases.sh
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_OLDER_THAN_DAYS: ${{ inputs.older_than_days }}
+          INPUT_KEEP_LATEST_N: ${{ inputs.keep_latest_n }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_TAG_NAME: ${{ vars.CLEANUP_TAG_NAME }}
+          VAR_OLDER_THAN_DAYS: ${{ vars.CLEANUP_OLDER_THAN_DAYS }}
+          VAR_KEEP_LATEST_N: ${{ vars.CLEANUP_KEEP_LATEST_N }}
+        run: |
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            export TAG_NAME="${VAR_TAG_NAME:-all}"
+            export OLDER_THAN_DAYS="${VAR_OLDER_THAN_DAYS:-30}"
+            export KEEP_LATEST_N="${VAR_KEEP_LATEST_N:-5}"
+            export DRY_RUN="false"
+          else
+            export TAG_NAME="${INPUT_TAG_NAME:-all}"
+            export OLDER_THAN_DAYS="${INPUT_OLDER_THAN_DAYS:-30}"
+            export KEEP_LATEST_N="${INPUT_KEEP_LATEST_N:-5}"
+            export DRY_RUN="${INPUT_DRY_RUN:-true}"
+          fi
+          ./scripts/cleanup_releases.sh

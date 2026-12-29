@@ -1,19 +1,20 @@
 name: "🛠️ Build Offline Image from Dockerfile / Git Repo"
-run-name: "Dockerfile [${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
+run-name: "Dockerfile [${{ inputs.source_mode }} / ${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
 
 on:
   workflow_dispatch:
     inputs:
       source_mode:
-        description: 'Build source: clone an external git_repo or use a path in this repo'
+        description: 'Build source: git_repo, repo_path, or inline Dockerfile text/base64:'
         required: true
         type: choice
         default: 'git_repo'
         options:
           - 'git_repo'
           - 'repo_path'
-      git_url:
-        description: 'Git repository URL (https://...) when source_mode=git_repo'
+          - 'inline'
+      git_url_or_dockerfile:
+        description: 'Git URL (git_repo mode) OR inline Dockerfile text (supports \n or base64:...)'
         required: false
         type: string
         default: ''
@@ -130,7 +131,8 @@ jobs:
         id: pkg
         env:
           SOURCE_MODE: ${{ inputs.source_mode }}
-          GIT_URL: ${{ inputs.git_url }}
+          GIT_URL: ${{ inputs.git_url_or_dockerfile }}
+          SOURCE_CONTENT: ${{ inputs.git_url_or_dockerfile }}
           GIT_REF: ${{ inputs.git_ref }}
           DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
           CONTEXT_PATH: ${{ inputs.context_path }}
@@ -140,6 +142,7 @@ jobs:
           COMPRESSION: ${{ inputs.compression }}
           BUILD_ARGS: ${{ inputs.build_args }}
           WORKSPACE_ROOT: ${{ github.workspace }}
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
         run: ./scripts/build_dockerfile.sh
 
       - name: Publish GitHub Release

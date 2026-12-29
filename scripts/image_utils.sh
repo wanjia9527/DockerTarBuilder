@@ -292,3 +292,91 @@ retry_cmd() {
   done
   return "$exit_code"
 }
+
+validate_image_entry() {
+  local entry="${1-}"
+  if [[ -z "$entry" ]]; then
+    return 1
+  fi
+  if [[ "$entry" == *"=>"* ]]; then
+    local src="${entry%%=>*}"
+    local dst="${entry#*=>}"
+    # Reject multiple '=>' delimiters.
+    if [[ "$dst" == *"=>"* ]]; then
+      return 1
+    fi
+    validate_image_ref "$src" && validate_image_ref "$dst"
+    return $?
+  fi
+  validate_image_ref "$entry"
+}
+
+split_image_retag() {
+  local entry="${1-}"
+  if [[ "$entry" == *"=>"* ]]; then
+    printf '%s\t%s\n' "${entry%%=>*}" "${entry#*=>}"
+  else
+    printf '%s\t%s\n' "$entry" "$entry"
+  fi
+}
+
+validate_https_url() {
+  local url="${1-}"
+  if [[ -z "$url" ]]; then
+    return 1
+  fi
+  python3 - "$url" <<'PY'
+import ipaddress
+import re
+import sys
+from urllib.parse import urlparse
+
+url = sys.argv[1]
+if any(ch.isspace() for ch in url):
+    sys.exit(1)
+if re.search(r'[`$;|&<>(){}\\\'\"]', url):
+    sys.exit(1)
+if not url.lower().startswith("https://"):
+    sys.exit(1)
+
+parsed = urlparse(url)
+if parsed.scheme != "https" or not parsed.hostname:
+    sys.exit(1)
+# Disallow embedded credentials in authority to avoid SSRF tricks.
+if parsed.username is not None or parsed.password is not None:
+    sys.exit(1)
+
+host = parsed.hostname.lower().rstrip(".")
+if host == "localhost" or host.endswith(".localhost"):
+    sys.exit(1)
+
+try:
+    ip = ipaddress.ip_address(host)
+except ValueError:
+    sys.exit(0)
+
+if (
+    ip.is_loopback
+    or ip.is_private
+    or ip.is_link_local
+    or ip.is_unspecified
+    or ip.is_reserved
+    or ip.is_multicast
+):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+split_platform_parts() {
+  local platform
+  platform="$(to_lower "$(trim_str "${1-}")")"
+  if ! validate_platform "$platform"; then
+    printf 'Invalid platform: %s\n' "$platform" >&2
+    return 1
+  fi
+  local p_os="" p_arch="" p_variant=""
+  IFS='/' read -r p_os p_arch p_variant <<< "$platform"
+  printf '%s\t%s\t%s\n' "$p_os" "$p_arch" "${p_variant-}"
+}
+
