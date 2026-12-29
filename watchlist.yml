@@ -1,0 +1,19 @@
+# Watchlist for scheduled smart-digest image mirroring (.github/workflows/scheduled-sync.yml).
+# Automatic daily runs are disabled unless you set repository variable AUTO_SYNC_ENABLED=true.
+# You can also trigger the workflow manually anytime via Actions -> Run workflow.
+
+defaults:
+  platform: all
+  preserve_path: false
+
+images:
+  - source: alpine:latest
+    enabled: true
+  # Example with explicit platform & custom target repo name:
+  # - source: nginx:alpine
+  #   platform: linux/amd64
+  #   target_name: my-nginx:alpine
+  #   enabled: true
+  # Example temporarily paused:
+  # - source: redis:7-alpine
+  #   enabled: false

@@ -30,8 +30,8 @@ if ! validate_platform "$PLATFORM"; then
   printf 'Error: invalid PLATFORM: %s\n' "$PLATFORM" >&2
   exit 1
 fi
-if [[ "$SOURCE_MODE" != "git_repo" && "$SOURCE_MODE" != "repo_path" ]]; then
-  printf 'Error: SOURCE_MODE must be git_repo or repo_path (got: %s).\n' "$SOURCE_MODE" >&2
+if [[ "$SOURCE_MODE" != "git_repo" && "$SOURCE_MODE" != "repo_path" && "$SOURCE_MODE" != "inline" ]]; then
+  printf 'Error: SOURCE_MODE must be git_repo, repo_path, or inline (got: %s).\n' "$SOURCE_MODE" >&2
   exit 1
 fi
 
@@ -86,6 +86,29 @@ if [[ "$SOURCE_MODE" == "git_repo" ]]; then
   printf 'Cloning %s ...\n' "$GIT_URL"
   git "${clone_args[@]}"
   build_root="$tmp_clone_dir"
+elif [[ "$SOURCE_MODE" == "inline" ]]; then
+  inline_content="${SOURCE_CONTENT-${GIT_URL-}}"
+  if [[ -z "$(trim_str "$inline_content")" ]]; then
+    printf 'Error: SOURCE_CONTENT (or GIT_URL) is required when SOURCE_MODE=inline.\n' >&2
+    exit 1
+  fi
+  tmp_clone_dir="$(mktemp -d)"
+  if [[ "$inline_content" == base64:* ]]; then
+    encoded_payload="${inline_content#base64:}"
+    if ! printf '%s' "$encoded_payload" | base64 -d > "${tmp_clone_dir}/Dockerfile"; then
+      printf 'Error: failed to decode base64: inline Dockerfile.\n' >&2
+      exit 1
+    fi
+  else
+    printf '%b\n' "$inline_content" > "${tmp_clone_dir}/Dockerfile"
+  fi
+  if [[ ! -s "${tmp_clone_dir}/Dockerfile" ]] || ! grep -qiE '^[[:space:]]*FROM[[:space:]]+' "${tmp_clone_dir}/Dockerfile"; then
+    printf 'Error: inline Dockerfile must be non-empty and contain a FROM directive.\n' >&2
+    exit 1
+  fi
+  build_root="$tmp_clone_dir"
+  CONTEXT_PATH="."
+  DOCKERFILE_PATH="Dockerfile"
 fi
 
 if ! context_abs="$(resolve_within_root "$build_root" "$CONTEXT_PATH")"; then
@@ -162,4 +185,4 @@ RELEASE_TAG="$RELEASE_TAG" \
 WORKSPACE_ROOT="$WORKSPACE_ROOT" \
   "${SCRIPT_DIR}/package_images.sh"
 
-META_DIR="$META_DIR" "${SCRIPT_DIR}/render_report.sh"
+META_DIR="$META_DIR" OUTPUT_DIR="$OUTPUT_DIR" "${SCRIPT_DIR}/render_report.sh"

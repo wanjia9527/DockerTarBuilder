@@ -13,10 +13,13 @@ FAIL_COUNT=0
 TMP_ROOT="$(mktemp -d)"
 TEST_IMAGES=(
   "dtb-test-single:v1"
+  "dtb-test-retagged:v2"
   "dtb-test-merge-a:v1"
   "dtb-test-merge-b:v1"
   "dtb-test-split:v1"
   "dtb-test-df:v1"
+  "dtb-test-inline:v1"
+  "dtb-test-inline-b64:v1"
 )
 
 cleanup() {
@@ -230,9 +233,67 @@ assert_fails "sync_registry propagates parse_images failure on invalid ref" \
   META_DIR="${TMP_ROOT}/bad-sync-meta" \
   "${SCRIPTS_DIR}/sync_registry.sh"
 
-printf '\n=== 4. Unit Tests: sync_registry.sh (mock skopeo) ===\n'
+# v2.1 image_utils helpers
+validate_image_entry "nginx:alpine=>my-nginx:v1" && pass "validate_image_entry accepts retag" || fail "validate_image_entry accepts retag"
+assert_fails "validate_image_entry rejects double =>" validate_image_entry "a:1=>b:2=>c:3"
+assert_fails "validate_image_entry rejects bad dst" validate_image_entry "nginx:alpine=>bad;id"
+assert_eq $'nginx:alpine\tmy-nginx:v1' "$(split_image_retag "nginx:alpine=>my-nginx:v1")" "split_image_retag splits src=>dst"
+assert_eq $'alpine:latest\talpine:latest' "$(split_image_retag "alpine:latest")" "split_image_retag handles single ref"
+validate_https_url "https://raw.githubusercontent.com/owner/repo/main/docker-compose.yml" && pass "validate_https_url accepts public https" || fail "validate_https_url accepts public https"
+assert_fails "validate_https_url rejects http" validate_https_url "http://example.com/list.txt"
+assert_fails "validate_https_url rejects file://" validate_https_url "file:///etc/passwd"
+assert_fails "validate_https_url rejects 127.0.0.1" validate_https_url "https://127.0.0.1/list.txt"
+assert_fails "validate_https_url rejects localhost" validate_https_url "https://localhost/list.txt"
+assert_fails "validate_https_url rejects metadata IP" validate_https_url "https://169.254.169.254/latest"
+assert_eq $'linux\tarm\tv7' "$(split_platform_parts "linux/arm/v7")" "split_platform_parts 3-part"
+assert_eq $'linux\tamd64\t' "$(split_platform_parts "linux/amd64")" "split_platform_parts 2-part"
+
+# v2.1 parse_images url: & retag tests using mock curl
 mock_bin="${TMP_ROOT}/mock-bin"
 mkdir -p "$mock_bin"
+cat > "${mock_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+while (( $# > 0 )); do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --proto|--max-time|--max-filesize) shift 2 ;;
+    --) shift; url="$1"; shift ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [[ "$url" == *".yml" ]]; then
+  cat > "$out" <<'YAML'
+services:
+  api:
+    image: nginx:alpine
+  db:
+    image: postgres:16-alpine
+YAML
+else
+  cat > "$out" <<'TXT'
+# remote list
+busybox:1.36
+alpine:latest=>my-alpine:v1
+TXT
+fi
+EOF
+chmod +x "${mock_bin}/curl"
+
+parsed_url_yml="$( CURL_BIN="${mock_bin}/curl" "${SCRIPTS_DIR}/parse_images.sh" "url:https://example.com/docker-compose.yml" "$REPO_ROOT" )"
+assert_eq $'nginx:alpine\npostgres:16-alpine' "$parsed_url_yml" "parse_images fetches remote Compose URL"
+parsed_url_txt="$( CURL_BIN="${mock_bin}/curl" "${SCRIPTS_DIR}/parse_images.sh" "url:https://example.com/images.txt" "$REPO_ROOT" )"
+assert_eq $'busybox:1.36\nalpine:latest=>my-alpine:v1' "$parsed_url_txt" "parse_images fetches remote text URL with retag"
+assert_fails "parse_images rejects http url:" env CURL_BIN="${mock_bin}/curl" "${SCRIPTS_DIR}/parse_images.sh" "url:http://example.com/a.txt" "$REPO_ROOT"
+assert_fails "parse_images rejects loopback url:" env CURL_BIN="${mock_bin}/curl" "${SCRIPTS_DIR}/parse_images.sh" "url:https://127.0.0.1/a.txt" "$REPO_ROOT"
+assert_eq "nginx:alpine=>my-nginx:v1" "$("${SCRIPTS_DIR}/parse_images.sh" "nginx:alpine=>my-nginx:v1" "$REPO_ROOT")" "parse_images accepts direct retag"
+assert_fails "parse_images rejects double =>" "${SCRIPTS_DIR}/parse_images.sh" "nginx:alpine=>a=>b" "$REPO_ROOT"
+assert_fails "parse_images rejects bad retag dst" "${SCRIPTS_DIR}/parse_images.sh" "nginx:alpine=>bad;id" "$REPO_ROOT"
+
+printf '\n=== 4. Unit Tests: sync_registry.sh (mock skopeo) ===\n'
 skopeo_log="${TMP_ROOT}/skopeo.log"
 cat > "${mock_bin}/skopeo" <<EOF
 #!/usr/bin/env bash
@@ -267,7 +328,7 @@ assert_contains "$(cat "${sync_meta}/sync-summary.md")" "docker pull ghcr.io/myu
 
 : > "$skopeo_log"
 SKOPEO_BIN="${mock_bin}/skopeo" \
-DOCKER_IMAGES="nginx:1.27" \
+DOCKER_IMAGES="nginx:1.27, alpine:latest=>custom-alpine:v1" \
 TARGET_REGISTRY="registry.example.com" \
 TARGET_NAMESPACE="OpsTeam" \
 PLATFORM="linux/arm/v7" \
@@ -277,7 +338,8 @@ WORKSPACE_ROOT="$REPO_ROOT" \
   "${SCRIPTS_DIR}/sync_registry.sh"
 
 skopeo_out_v7="$(cat "$skopeo_log")"
-assert_contains "$skopeo_out_v7" "--override-os linux --override-arch arm --override-variant v7 docker://nginx:1.27 docker://registry.example.com/opsteam/nginx:1.27" "sync_registry passes os/arch/variant overrides"
+assert_contains "$skopeo_out_v7" "CMD --override-os linux --override-arch arm --override-variant v7 copy --retry-times 3 docker://nginx:1.27 docker://registry.example.com/opsteam/nginx:1.27" "sync_registry places --override-* before copy"
+assert_contains "$skopeo_out_v7" "docker://alpine:latest docker://registry.example.com/opsteam/custom-alpine:v1" "sync_registry supports src=>dst custom destination"
 
 printf '\n=== 5. Unit Tests: cleanup_releases.sh (mock gh) ===\n'
 gh_log="${TMP_ROOT}/gh.log"
@@ -528,6 +590,271 @@ DOCKERFILE
   docker load -i "$df_archive" >/dev/null
   got_label="$(docker image inspect "dtb-test-df:v1" --format '{{index .Config.Labels "org.example.test"}}')"
   assert_eq "ci-ok" "$got_label" "build_dockerfile applied BUILD_ARGS and reloaded image"
+  docker rmi -f "dtb-test-df:v1" >/dev/null 2>&1 || true
+
+  # 6e. Retag packaging (src=>dst)
+  build_scratch_image "dtb-test-single:v1" 4096
+  out_retag="${TMP_ROOT}/out-retag"
+  meta_retag="${TMP_ROOT}/meta-retag"
+  DOCKER_IMAGES="dtb-test-single:v1=>dtb-test-retagged:v2" \
+  PLATFORMS="linux/amd64" \
+  COMPRESSION="gzip" \
+  OUTPUT_MODE="release" \
+  SPLIT_SIZE_MB="1900" \
+  PULL_POLICY="never" \
+  CLEANUP_DOCKER_IMAGES="true" \
+  OUTPUT_DIR="$out_retag" \
+  META_DIR="$meta_retag" \
+    "${SCRIPTS_DIR}/package_images.sh"
+  GH_PROXY_PREFIX="https://mirror.example.com" META_DIR="$meta_retag" OUTPUT_DIR="$out_retag" "${SCRIPTS_DIR}/render_report.sh" >/dev/null
+
+  retag_archive="${out_retag}/dtb-test-retagged_v2-amd64.tar.gz"
+  [[ -f "$retag_archive" ]] && pass "Retag archive named after dst image" || fail "Retag archive missing"
+  assert_contains "$(cat "${meta_retag}/release-body.md")" "https://mirror.example.com/https://github.com/" "GH_PROXY_PREFIX applied to download commands"
+  assert_contains "$(cat "${meta_retag}/release-body.md")" "dtb-test-retagged:v2" "Report shows Saved As dst tag"
+  docker load -i "$retag_archive" >/dev/null
+  docker image inspect "dtb-test-retagged:v2" >/dev/null 2>&1 \
+    && pass "Retagged image loaded under dst tag" \
+    || fail "Retagged image missing under dst tag"
+  docker rmi -f "dtb-test-single:v1" "dtb-test-retagged:v2" >/dev/null 2>&1 || true
+
+  # 6f. Generated load-images.sh lint + real execution (standalone + split + SHA256SUMS.txt)
+  loader_dir="${TMP_ROOT}/loader-dir"
+  mkdir -p "$loader_dir"
+  cp "${out_retag}/dtb-test-retagged_v2-amd64.tar.gz" "${loader_dir}/"
+  cp "${out_split}/dtb-test-split_v1-amd64.tar.gz.part"* "${loader_dir}/"
+  cp "${out_retag}/load-images.sh" "${loader_dir}/"
+  cat "${meta_retag}/SHA256SUMS.txt" "${meta_split}/SHA256SUMS.txt" > "${loader_dir}/SHA256SUMS.txt"
+  if shellcheck -S warning "${loader_dir}/load-images.sh" >/dev/null 2>&1; then
+    pass "Generated load-images.sh passes shellcheck"
+  else
+    fail "Generated load-images.sh failed shellcheck"
+  fi
+  bash "${loader_dir}/load-images.sh" >/dev/null
+  if docker image inspect "dtb-test-retagged:v2" >/dev/null 2>&1 && docker image inspect "dtb-test-split:v1" >/dev/null 2>&1; then
+    pass "load-images.sh verified checksums and loaded standalone + split archives"
+  else
+    fail "load-images.sh did not restore both standalone and split images"
+  fi
+  docker rmi -f "dtb-test-retagged:v2" "dtb-test-split:v1" >/dev/null 2>&1 || true
+
+  # 6g. Real skopeo export engine integration tests (docker-archive & oci-archive)
+  if command -v skopeo >/dev/null 2>&1; then
+    build_scratch_image "dtb-test-single:v1" 4096
+    out_sk_da="${TMP_ROOT}/out-sk-da"
+    meta_sk_da="${TMP_ROOT}/meta-sk-da"
+    DOCKER_IMAGES="dtb-test-single:v1" \
+    PLATFORMS="linux/amd64" \
+    EXPORT_ENGINE="skopeo" \
+    ARCHIVE_FORMAT="docker-archive" \
+    COMPRESSION="gzip" \
+    OUTPUT_MODE="artifact" \
+    SPLIT_SIZE_MB="0" \
+    PULL_POLICY="never" \
+    CLEANUP_DOCKER_IMAGES="true" \
+    OUTPUT_DIR="$out_sk_da" \
+    META_DIR="$meta_sk_da" \
+      "${SCRIPTS_DIR}/package_images.sh"
+    sk_da_file="${out_sk_da}/dtb-test-single_v1-amd64.tar.gz"
+    [[ -f "$sk_da_file" ]] && pass "skopeo docker-archive created" || fail "skopeo docker-archive missing"
+    docker load -i "$sk_da_file" >/dev/null
+    docker image inspect "dtb-test-single:v1" >/dev/null 2>&1 \
+      && pass "skopeo docker-archive reloaded into Docker" \
+      || fail "skopeo docker-archive failed to reload"
+
+    out_sk_oci="${TMP_ROOT}/out-sk-oci"
+    meta_sk_oci="${TMP_ROOT}/meta-sk-oci"
+    DOCKER_IMAGES="dtb-test-single:v1" \
+    PLATFORMS="linux/amd64" \
+    EXPORT_ENGINE="skopeo" \
+    ARCHIVE_FORMAT="oci-archive" \
+    COMPRESSION="gzip" \
+    OUTPUT_MODE="artifact" \
+    SPLIT_SIZE_MB="0" \
+    PULL_POLICY="never" \
+    CLEANUP_DOCKER_IMAGES="true" \
+    OUTPUT_DIR="$out_sk_oci" \
+    META_DIR="$meta_sk_oci" \
+      "${SCRIPTS_DIR}/package_images.sh"
+    META_DIR="$meta_sk_oci" OUTPUT_DIR="$out_sk_oci" "${SCRIPTS_DIR}/render_report.sh" >/dev/null
+    sk_oci_file="${out_sk_oci}/dtb-test-single_v1-amd64-oci.tar.gz"
+    if [[ -f "$sk_oci_file" ]] && tar -tzf "$sk_oci_file" | grep -qx "oci-layout"; then
+      pass "skopeo oci-archive contains valid oci-layout"
+    else
+      fail "skopeo oci-archive missing or invalid oci-layout"
+    fi
+    assert_contains "$(cat "${meta_sk_oci}/release-body.md")" "podman load -i" "OCI report includes podman load command"
+    # Single-file artifact must not copy load-images.sh into OUTPUT_DIR.
+    if [[ -f "${out_sk_oci}/load-images.sh" ]]; then
+      fail "Single-file artifact OUTPUT_DIR should not contain load-images.sh"
+    else
+      pass "Single-file artifact OUTPUT_DIR stays strictly single file"
+    fi
+  else
+    fail "skopeo is not installed for offline skopeo integration tests"
+  fi
+
+  # 6h. build_dockerfile inline mode (\n escaped AND base64:)
+  # Use a local layered base image so docker save works on both containerd and classic overlay2 daemons.
+  build_scratch_image "dtb-test-single:v1" 4096
+  out_in="${TMP_ROOT}/out-inline"
+  meta_in="${TMP_ROOT}/meta-inline"
+  SOURCE_MODE="inline" \
+  SOURCE_CONTENT='FROM dtb-test-single:v1\nLABEL org.example.inline="newline-ok"' \
+  IMAGE_NAME="dtb-test-inline:v1" \
+  PLATFORM="linux/amd64" \
+  COMPRESSION="gzip" \
+  OUTPUT_MODE="artifact" \
+  SPLIT_SIZE_MB="0" \
+  OUTPUT_DIR="$out_in" \
+  META_DIR="$meta_in" \
+    "${SCRIPTS_DIR}/build_dockerfile.sh"
+  docker load -i "${out_in}/dtb-test-inline_v1-amd64.tar.gz" >/dev/null
+  got_in_label="$(docker image inspect "dtb-test-inline:v1" --format '{{index .Config.Labels "org.example.inline"}}')"
+  assert_eq "newline-ok" "$got_in_label" "build_dockerfile inline \\n mode builds and reloads"
+  docker rmi -f "dtb-test-inline:v1" >/dev/null 2>&1 || true
+
+  b64_df="$(printf 'FROM dtb-test-single:v1\nLABEL org.example.inline="b64-ok"\n' | base64 -w0)"
+  out_b64="${TMP_ROOT}/out-inline-b64"
+  meta_b64="${TMP_ROOT}/meta-inline-b64"
+  SOURCE_MODE="inline" \
+  SOURCE_CONTENT="base64:${b64_df}" \
+  IMAGE_NAME="dtb-test-inline-b64:v1" \
+  PLATFORM="linux/amd64" \
+  COMPRESSION="gzip" \
+  OUTPUT_MODE="artifact" \
+  SPLIT_SIZE_MB="0" \
+  OUTPUT_DIR="$out_b64" \
+  META_DIR="$meta_b64" \
+    "${SCRIPTS_DIR}/build_dockerfile.sh"
+  docker load -i "${out_b64}/dtb-test-inline-b64_v1-amd64.tar.gz" >/dev/null
+  got_b64_label="$(docker image inspect "dtb-test-inline-b64:v1" --format '{{index .Config.Labels "org.example.inline"}}')"
+  assert_eq "b64-ok" "$got_b64_label" "build_dockerfile inline base64: mode builds and reloads"
+  docker rmi -f "dtb-test-inline-b64:v1" "dtb-test-single:v1" >/dev/null 2>&1 || true
+fi
+
+printf '\n=== 7. Unit Tests: inspect_images.sh (mock skopeo & trivy) ===\n'
+cat > "${mock_bin}/skopeo-inspect" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="${1-}"
+shift || true
+if [[ "$cmd" == "list-tags" ]]; then
+  printf '{"Repository":"docker.io/library/huge","Tags":["1.0","2.0","latest"]}\n'
+elif [[ "$cmd" == "inspect" ]]; then
+  args="$*"
+  if [[ "$args" == *"@sha256:aaa111"* ]]; then
+    # 2100 MiB -> triggers >1900 MiB split warning
+    printf '{"layers":[{"size":2202009600}]}\n'
+  elif [[ "$args" == *"@sha256:bbb222"* ]]; then
+    printf '{"layers":[{"size":10485760}]}\n'
+  else
+    printf '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:aaa111"},{"platform":{"os":"linux","architecture":"arm64","variant":"v8"},"digest":"sha256:bbb222"}]}\n'
+  fi
+fi
+EOF
+chmod +x "${mock_bin}/skopeo-inspect"
+
+cat > "${mock_bin}/trivy-mock" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '{"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-2026-0001","PkgName":"openssl","InstalledVersion":"3.0.1","FixedVersion":"3.0.2","Severity":"CRITICAL"},{"VulnerabilityID":"CVE-2026-0002","PkgName":"curl","InstalledVersion":"8.0.0","FixedVersion":"","Severity":"HIGH"}]}]}\n'
+EOF
+chmod +x "${mock_bin}/trivy-mock"
+
+inspect_meta="${TMP_ROOT}/inspect-meta"
+SKOPEO_BIN="${mock_bin}/skopeo-inspect" \
+TRIVY_CMD="${mock_bin}/trivy-mock" \
+DOCKER_IMAGES="huge:latest" \
+LIST_TAGS="true" \
+SCAN_VULNERABILITIES="true" \
+SCAN_PLATFORM="linux/amd64" \
+META_DIR="$inspect_meta" \
+  "${SCRIPTS_DIR}/inspect_images.sh" >/dev/null
+
+inspect_md="$(cat "${inspect_meta}/inspect-summary.md")"
+assert_contains "$inspect_md" ">1900 MiB" "inspect_images flags oversized platform"
+assert_contains "$inspect_md" "linux/arm64/v8" "inspect_images lists multi-arch variant"
+assert_contains "$inspect_md" "latest, 2.0, 1.0" "inspect_images lists latest tags"
+assert_contains "$inspect_md" "CVE-2026-0001" "inspect_images includes CRITICAL CVE"
+assert_contains "$inspect_md" "**CRITICAL**: \`1\` | **HIGH**: \`1\`" "inspect_images summarizes CVE counts"
+
+printf '\n=== 8. Unit Tests: run_watchlist.sh (mock skopeo) ===\n'
+wl_log="${TMP_ROOT}/wl.log"
+wl_file="${TMP_ROOT}/watchlist.yml"
+cat > "$wl_file" <<'YAML'
+defaults:
+  platform: all
+  preserve_path: false
+images:
+  - source: same/img:1.0
+    enabled: true
+  - source: changed/img:2.0
+    enabled: true
+  - source: disabled/img:3.0
+    enabled: false
+YAML
+
+cat > "${mock_bin}/skopeo-wl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+args="\$*"
+if [[ "\$1" == "login" ]]; then
+  cat >/dev/null
+  exit 0
+elif [[ "\$args" == *"copy"* ]]; then
+  printf 'COPY %s\n' "\$args" >> "${wl_log}"
+  exit 0
+elif [[ "\$args" == *"inspect --raw"* ]]; then
+  if [[ "\$args" == *"same/img:1.0"* || "\$args" == *"same-img:1.0"* ]]; then
+    printf '{"manifest":"identical"}'
+  elif [[ "\$args" == *"changed/img:2.0"* ]]; then
+    printf '{"manifest":"new-v2"}'
+  elif [[ "\$args" == *"changed-img:2.0"* ]]; then
+    printf '{"manifest":"old-v1"}'
+  else
+    exit 1
+  fi
+fi
+EOF
+chmod +x "${mock_bin}/skopeo-wl"
+
+: > "$wl_log"
+wl_meta="${TMP_ROOT}/wl-meta"
+SKOPEO_BIN="${mock_bin}/skopeo-wl" \
+WATCHLIST_FILE="$wl_file" \
+TARGET_REGISTRY="ghcr.io" \
+TARGET_NAMESPACE="MyUser" \
+FORCE_SYNC="false" \
+DRY_RUN="false" \
+META_DIR="$wl_meta" \
+  "${SCRIPTS_DIR}/run_watchlist.sh" >/dev/null
+
+wl_calls="$(cat "$wl_log")"
+if [[ "$wl_calls" == *"same/img:1.0"* || "$wl_calls" == *"disabled/img:3.0"* ]]; then
+  fail "run_watchlist copied skipped/disabled image: $wl_calls"
+else
+  pass "run_watchlist skips unchanged digest and disabled images"
+fi
+assert_contains "$wl_calls" "docker://changed/img:2.0 docker://ghcr.io/myuser/changed-img:2.0" "run_watchlist copies changed digest image"
+assert_contains "$(cat "${wl_meta}/watchlist-summary.md")" "skipped (up-to-date)" "run_watchlist summary records skipped status"
+
+: > "$wl_log"
+SKOPEO_BIN="${mock_bin}/skopeo-wl" \
+WATCHLIST_FILE="$wl_file" \
+TARGET_REGISTRY="ghcr.io" \
+TARGET_NAMESPACE="MyUser" \
+FORCE_SYNC="true" \
+DRY_RUN="false" \
+META_DIR="$wl_meta" \
+  "${SCRIPTS_DIR}/run_watchlist.sh" >/dev/null
+
+wl_force_calls="$(cat "$wl_log")"
+assert_contains "$wl_force_calls" "docker://same/img:1.0 docker://ghcr.io/myuser/same-img:1.0" "run_watchlist FORCE_SYNC=true copies matching digest"
+if [[ "$wl_force_calls" == *"disabled/img:3.0"* ]]; then
+  fail "run_watchlist FORCE_SYNC=true copied disabled image: $wl_force_calls"
+else
+  pass "run_watchlist FORCE_SYNC=true respects enabled=false"
 fi
 
 printf '\n=== Test Summary ===\n'

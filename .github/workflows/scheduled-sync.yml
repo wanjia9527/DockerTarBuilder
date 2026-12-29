@@ -1,0 +1,93 @@
+name: "⏰ Scheduled Watchlist Sync (Smart Digest Check)"
+run-name: "Watchlist Sync [${{ inputs.target_registry || 'auto' }}]"
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      watchlist_path:
+        description: 'Path to watchlist YAML file in repository'
+        required: false
+        type: string
+        default: 'watchlist.yml'
+      target_registry:
+        description: 'Destination registry (ghcr.io uses GITHUB_TOKEN; custom uses TARGET_* secrets)'
+        required: false
+        type: choice
+        default: 'ghcr.io'
+        options:
+          - 'ghcr.io'
+          - 'custom'
+      force_sync:
+        description: 'Force copy even when destination digest already matches source'
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Preview sync actions without copying images'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  watchlist_sync:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_SYNC_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install skopeo and jq
+        run: |
+          pkgs=()
+          command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Run watchlist sync
+        env:
+          INPUT_WATCHLIST_PATH: ${{ inputs.watchlist_path }}
+          INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
+          INPUT_FORCE_SYNC: ${{ inputs.force_sync }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_WATCHLIST_PATH: ${{ vars.WATCHLIST_PATH }}
+          VAR_WATCHLIST_TARGET_REGISTRY: ${{ vars.WATCHLIST_TARGET_REGISTRY }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN_VAL: ${{ github.token }}
+          SECRET_TARGET_REGISTRY: ${{ secrets.TARGET_REGISTRY }}
+          SECRET_TARGET_NAMESPACE: ${{ secrets.TARGET_NAMESPACE }}
+          SECRET_TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
+          SECRET_TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD }}
+          SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          export WATCHLIST_FILE="${INPUT_WATCHLIST_PATH:-${VAR_WATCHLIST_PATH:-watchlist.yml}}"
+          export FORCE_SYNC="${INPUT_FORCE_SYNC:-false}"
+          export DRY_RUN="${INPUT_DRY_RUN:-false}"
+          target_choice="${INPUT_TARGET_REGISTRY:-${VAR_WATCHLIST_TARGET_REGISTRY:-ghcr.io}}"
+          if [[ "$target_choice" == "ghcr.io" ]]; then
+            export TARGET_REGISTRY="ghcr.io"
+            export TARGET_NAMESPACE="$REPO_OWNER"
+            export TARGET_USERNAME="$GH_ACTOR"
+            export TARGET_PASSWORD="$GH_TOKEN_VAL"
+          else
+            if [[ -z "$SECRET_TARGET_REGISTRY" || -z "$SECRET_TARGET_USERNAME" || -z "$SECRET_TARGET_PASSWORD" ]]; then
+              printf 'Error: custom registry requires TARGET_REGISTRY, TARGET_USERNAME, and TARGET_PASSWORD secrets.\n' >&2
+              exit 1
+            fi
+            export TARGET_REGISTRY="$SECRET_TARGET_REGISTRY"
+            export TARGET_NAMESPACE="${SECRET_TARGET_NAMESPACE:-$REPO_OWNER}"
+            export TARGET_USERNAME="$SECRET_TARGET_USERNAME"
+            export TARGET_PASSWORD="$SECRET_TARGET_PASSWORD"
+          fi
+          ./scripts/run_watchlist.sh
