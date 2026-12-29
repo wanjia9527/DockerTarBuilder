@@ -1,0 +1,7 @@
+# Example image list for DockerTarBuilder
+# Usage: set docker_images input to `file:examples/images.txt`
+# Lines starting with '#' and blank lines are ignored.
+
+alpine:latest
+busybox:stable-glibc
+alpine/curl:latest

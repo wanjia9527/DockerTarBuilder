@@ -1,0 +1,173 @@
+name: "🛠️ Build Offline Image from Dockerfile / Git Repo"
+run-name: "Dockerfile [${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_mode:
+        description: 'Build source: clone an external git_repo or use a path in this repo'
+        required: true
+        type: choice
+        default: 'git_repo'
+        options:
+          - 'git_repo'
+          - 'repo_path'
+      git_url:
+        description: 'Git repository URL (https://...) when source_mode=git_repo'
+        required: false
+        type: string
+        default: ''
+      git_ref:
+        description: 'Optional Git branch or tag when source_mode=git_repo'
+        required: false
+        type: string
+        default: ''
+      dockerfile_path:
+        description: 'Relative path to Dockerfile within source root'
+        required: false
+        type: string
+        default: 'Dockerfile'
+      context_path:
+        description: 'Relative path to build context within source root'
+        required: false
+        type: string
+        default: '.'
+      image_name:
+        description: 'Output image tag (e.g. myapp:v1.0)'
+        required: true
+        type: string
+        default: 'custom-app:latest'
+      platform:
+        description: 'Target platform for cross-architecture build'
+        required: true
+        type: choice
+        default: 'linux/amd64'
+        options:
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/arm/v7'
+          - 'linux/arm/v6'
+          - 'linux/386'
+          - 'linux/riscv64'
+      output_mode:
+        description: 'Delivery target: release or artifact'
+        required: true
+        type: choice
+        default: 'release'
+        options:
+          - 'release'
+          - 'artifact'
+      compression:
+        description: 'Archive compression format'
+        required: true
+        type: choice
+        default: 'gzip'
+        options:
+          - 'gzip'
+          - 'zstd'
+          - 'none'
+      build_args:
+        description: 'Optional build args (comma or newline separated KEY=VALUE)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build_dockerfile:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        run: ./scripts/free_disk_space.sh
+
+      - name: Install compression tools
+        env:
+          COMPRESSION: ${{ inputs.compression }}
+        run: |
+          pkgs=()
+          if [[ "$COMPRESSION" == "gzip" ]]; then
+            command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+          elif [[ "$COMPRESSION" == "zstd" ]]; then
+            command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Check optional registry credentials
+        id: docker_creds
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Login to source registry (optional)
+        if: ${{ steps.docker_creds.outputs.enabled == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and package Dockerfile image
+        id: pkg
+        env:
+          SOURCE_MODE: ${{ inputs.source_mode }}
+          GIT_URL: ${{ inputs.git_url }}
+          GIT_REF: ${{ inputs.git_ref }}
+          DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
+          CONTEXT_PATH: ${{ inputs.context_path }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          PLATFORM: ${{ inputs.platform }}
+          OUTPUT_MODE: ${{ inputs.output_mode }}
+          COMPRESSION: ${{ inputs.compression }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: ./scripts/build_dockerfile.sh
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.output_mode == 'release' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.pkg.outputs.release_tag }}
+          name: ${{ steps.pkg.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Upload single artifact directly (no zip wrapper)
+        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.pkg.outputs.single_file_path }}
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload multiple artifacts (zip without double compression)
+        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

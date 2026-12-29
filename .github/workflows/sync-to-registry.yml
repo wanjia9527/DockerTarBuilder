@@ -1,0 +1,96 @@
+name: "🚀 Sync Docker Images to Registry (GHCR / Custom)"
+run-name: "Sync [${{ inputs.target_registry }} / ${{ inputs.platform }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      docker_images:
+        description: 'Docker image(s), comma/newline/中文逗号 separated, or file:examples/images.txt'
+        required: true
+        type: string
+        default: 'alpine:latest'
+      target_registry:
+        description: 'Destination registry (ghcr.io uses GITHUB_TOKEN; custom uses TARGET_* secrets)'
+        required: true
+        type: choice
+        default: 'ghcr.io'
+        options:
+          - 'ghcr.io'
+          - 'custom'
+      target_namespace:
+        description: 'Destination namespace/owner (defaults to repo owner for ghcr.io, or TARGET_NAMESPACE secret)'
+        required: false
+        type: string
+        default: ''
+      platform:
+        description: 'Platform to mirror (all copies full multi-arch manifest list)'
+        required: true
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/arm/v7'
+          - 'linux/arm/v6'
+          - 'linux/386'
+          - 'linux/riscv64'
+      preserve_path:
+        description: 'Keep nested repository path (true) or flatten "/" to "-" (false)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  sync_images:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install skopeo
+        run: |
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+      - name: Mirror images with skopeo
+        env:
+          DOCKER_IMAGES: ${{ inputs.docker_images }}
+          INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
+          INPUT_TARGET_NAMESPACE: ${{ inputs.target_namespace }}
+          PLATFORM: ${{ inputs.platform }}
+          PRESERVE_PATH: ${{ inputs.preserve_path }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN_VAL: ${{ github.token }}
+          SECRET_TARGET_REGISTRY: ${{ secrets.TARGET_REGISTRY }}
+          SECRET_TARGET_NAMESPACE: ${{ secrets.TARGET_NAMESPACE }}
+          SECRET_TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
+          SECRET_TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD }}
+          SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ "$INPUT_TARGET_REGISTRY" == "ghcr.io" ]]; then
+            export TARGET_REGISTRY="ghcr.io"
+            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$REPO_OWNER}"
+            export TARGET_USERNAME="$GH_ACTOR"
+            export TARGET_PASSWORD="$GH_TOKEN_VAL"
+          else
+            if [[ -z "$SECRET_TARGET_REGISTRY" || -z "$SECRET_TARGET_USERNAME" || -z "$SECRET_TARGET_PASSWORD" ]]; then
+              printf 'Error: custom registry requires TARGET_REGISTRY, TARGET_USERNAME, and TARGET_PASSWORD secrets.\n' >&2
+              exit 1
+            fi
+            export TARGET_REGISTRY="$SECRET_TARGET_REGISTRY"
+            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$SECRET_TARGET_NAMESPACE}"
+            export TARGET_USERNAME="$SECRET_TARGET_USERNAME"
+            export TARGET_PASSWORD="$SECRET_TARGET_PASSWORD"
+          fi
+          ./scripts/sync_registry.sh

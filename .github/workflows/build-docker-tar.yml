@@ -1,0 +1,180 @@
+name: "🐳 Build Docker Image Tar (Release / Artifact)"
+run-name: "Build [${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      docker_images:
+        description: 'Docker image(s), comma/newline/中文逗号 separated, or file:examples/images.txt'
+        required: true
+        type: string
+        default: 'alpine:latest'
+      platform:
+        description: 'Target platform (choose "custom" to use custom_platform)'
+        required: true
+        type: choice
+        default: 'linux/amd64'
+        options:
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/arm/v7'
+          - 'linux/arm/v6'
+          - 'linux/386'
+          - 'linux/riscv64'
+          - 'linux/amd64,linux/arm64'
+          - 'custom'
+      custom_platform:
+        description: 'Custom platform(s) when platform=custom (e.g. linux/s390x or linux/amd64,linux/arm64)'
+        required: false
+        type: string
+        default: ''
+      output_mode:
+        description: 'Delivery target: release (supports >2GB auto-split) or artifact'
+        required: true
+        type: choice
+        default: 'release'
+        options:
+          - 'release'
+          - 'artifact'
+      compression:
+        description: 'Compression algorithm (gzip uses multi-core pigz; zstd is faster & smaller)'
+        required: true
+        type: choice
+        default: 'gzip'
+        options:
+          - 'gzip'
+          - 'zstd'
+          - 'none'
+      merge_images:
+        description: 'Save multiple images into a single archive to share base layers'
+        required: false
+        type: boolean
+        default: false
+      split_size_mb:
+        description: 'Split archives larger than N MiB in release mode (0 disables splitting)'
+        required: false
+        type: string
+        default: '1900'
+      release_tag:
+        description: 'Optional custom release tag (empty uses DockerTarBuilder-<ARCH>)'
+        required: false
+        type: string
+        default: ''
+      artifact_retention_days:
+        description: 'Artifact retention days (1-90, used only when output_mode=artifact)'
+        required: false
+        type: string
+        default: '7'
+      free_disk_space:
+        description: 'Remove unused runner toolchains to free ~25-30 GiB for large images'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_package:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        if: ${{ inputs.free_disk_space }}
+        run: ./scripts/free_disk_space.sh
+
+      - name: Install compression tools
+        env:
+          COMPRESSION: ${{ inputs.compression }}
+        run: |
+          pkgs=()
+          if [[ "$COMPRESSION" == "gzip" ]]; then
+            command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+          elif [[ "$COMPRESSION" == "zstd" ]]; then
+            command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Check optional registry credentials
+        id: docker_creds
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Login to source registry (optional)
+        if: ${{ steps.docker_creds.outputs.enabled == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Pull and package Docker images
+        id: pkg
+        env:
+          DOCKER_IMAGES: ${{ inputs.docker_images }}
+          PLATFORM: ${{ inputs.platform }}
+          CUSTOM_PLATFORM: ${{ inputs.custom_platform }}
+          OUTPUT_MODE: ${{ inputs.output_mode }}
+          COMPRESSION: ${{ inputs.compression }}
+          MERGE_IMAGES: ${{ inputs.merge_images }}
+          SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: |
+          if [[ "$PLATFORM" == "custom" ]]; then
+            if [[ -z "$CUSTOM_PLATFORM" ]]; then
+              printf 'Error: custom_platform must be provided when platform=custom.\n' >&2
+              exit 1
+            fi
+            export PLATFORMS="$CUSTOM_PLATFORM"
+          else
+            export PLATFORMS="$PLATFORM"
+          fi
+          ./scripts/package_images.sh
+
+      - name: Generate build summary and release notes
+        env:
+          META_DIR: build-meta
+        run: ./scripts/render_report.sh
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.output_mode == 'release' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.pkg.outputs.release_tag }}
+          name: ${{ steps.pkg.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Upload single artifact directly (no zip wrapper)
+        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.pkg.outputs.single_file_path }}
+          archive: false
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: error
+
+      - name: Upload multiple artifacts (zip without double compression)
+        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: dist/*
+          compression-level: 0
+          retention-days: ${{ inputs.artifact_retention_days }}
+          if-no-files-found: error

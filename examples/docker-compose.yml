@@ -1,0 +1,12 @@
+# Example Docker Compose file for DockerTarBuilder
+# Usage: set docker_images input to `file:examples/docker-compose.yml`
+
+services:
+  web:
+    image: nginx:alpine
+    restart: unless-stopped
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+  helper:
+    image: "alpine:latest" # inline comment supported
