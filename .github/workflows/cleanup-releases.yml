@@ -1,0 +1,46 @@
+name: "🧹 Cleanup Old Release Assets"
+run-name: "Cleanup [${{ inputs.tag_name }} older than ${{ inputs.older_than_days }}d, dry_run=${{ inputs.dry_run }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to clean ("all" matches DockerTarBuilder-* releases)'
+        required: true
+        type: string
+        default: 'all'
+      older_than_days:
+        description: 'Delete assets older than this many days'
+        required: true
+        type: string
+        default: '30'
+      keep_latest_n:
+        description: 'Always keep at least the newest N assets per release'
+        required: true
+        type: string
+        default: '5'
+      dry_run:
+        description: 'Preview deletions without actually removing assets'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup_assets:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Clean up old release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          OLDER_THAN_DAYS: ${{ inputs.older_than_days }}
+          KEEP_LATEST_N: ${{ inputs.keep_latest_n }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: ./scripts/cleanup_releases.sh
