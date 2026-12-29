@@ -185,4 +185,4 @@ RELEASE_TAG="$RELEASE_TAG" \
 WORKSPACE_ROOT="$WORKSPACE_ROOT" \
   "${SCRIPT_DIR}/package_images.sh"
 
-META_DIR="$META_DIR" "${SCRIPT_DIR}/render_report.sh"
+META_DIR="$META_DIR" OUTPUT_DIR="$OUTPUT_DIR" "${SCRIPT_DIR}/render_report.sh"

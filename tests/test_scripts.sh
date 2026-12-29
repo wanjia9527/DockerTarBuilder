@@ -695,10 +695,12 @@ DOCKERFILE
   fi
 
   # 6h. build_dockerfile inline mode (\n escaped AND base64:)
+  # Use a local layered base image so docker save works on both containerd and classic overlay2 daemons.
+  build_scratch_image "dtb-test-single:v1" 4096
   out_in="${TMP_ROOT}/out-inline"
   meta_in="${TMP_ROOT}/meta-inline"
   SOURCE_MODE="inline" \
-  SOURCE_CONTENT='FROM scratch\nLABEL org.example.inline="newline-ok"' \
+  SOURCE_CONTENT='FROM dtb-test-single:v1\nLABEL org.example.inline="newline-ok"' \
   IMAGE_NAME="dtb-test-inline:v1" \
   PLATFORM="linux/amd64" \
   COMPRESSION="gzip" \
@@ -712,7 +714,7 @@ DOCKERFILE
   assert_eq "newline-ok" "$got_in_label" "build_dockerfile inline \\n mode builds and reloads"
   docker rmi -f "dtb-test-inline:v1" >/dev/null 2>&1 || true
 
-  b64_df="$(printf 'FROM scratch\nLABEL org.example.inline="b64-ok"\n' | base64 -w0)"
+  b64_df="$(printf 'FROM dtb-test-single:v1\nLABEL org.example.inline="b64-ok"\n' | base64 -w0)"
   out_b64="${TMP_ROOT}/out-inline-b64"
   meta_b64="${TMP_ROOT}/meta-inline-b64"
   SOURCE_MODE="inline" \
@@ -728,7 +730,7 @@ DOCKERFILE
   docker load -i "${out_b64}/dtb-test-inline-b64_v1-amd64.tar.gz" >/dev/null
   got_b64_label="$(docker image inspect "dtb-test-inline-b64:v1" --format '{{index .Config.Labels "org.example.inline"}}')"
   assert_eq "b64-ok" "$got_b64_label" "build_dockerfile inline base64: mode builds and reloads"
-  docker rmi -f "dtb-test-inline-b64:v1" >/dev/null 2>&1 || true
+  docker rmi -f "dtb-test-inline-b64:v1" "dtb-test-single:v1" >/dev/null 2>&1 || true
 fi
 
 printf '\n=== 7. Unit Tests: inspect_images.sh (mock skopeo & trivy) ===\n'
@@ -810,6 +812,8 @@ elif [[ "\$args" == *"inspect --raw"* ]]; then
     printf '{"manifest":"new-v2"}'
   elif [[ "\$args" == *"changed-img:2.0"* ]]; then
     printf '{"manifest":"old-v1"}'
+  else
+    exit 1
   fi
 fi
 EOF
@@ -845,7 +849,13 @@ DRY_RUN="false" \
 META_DIR="$wl_meta" \
   "${SCRIPTS_DIR}/run_watchlist.sh" >/dev/null
 
-assert_contains "$(cat "$wl_log")" "docker://same/img:1.0 docker://ghcr.io/myuser/same-img:1.0" "run_watchlist FORCE_SYNC=true copies matching digest"
+wl_force_calls="$(cat "$wl_log")"
+assert_contains "$wl_force_calls" "docker://same/img:1.0 docker://ghcr.io/myuser/same-img:1.0" "run_watchlist FORCE_SYNC=true copies matching digest"
+if [[ "$wl_force_calls" == *"disabled/img:3.0"* ]]; then
+  fail "run_watchlist FORCE_SYNC=true copied disabled image: $wl_force_calls"
+else
+  pass "run_watchlist FORCE_SYNC=true respects enabled=false"
+fi
 
 printf '\n=== Test Summary ===\n'
 printf 'Passed: %d | Failed: %d\n' "$PASS_COUNT" "$FAIL_COUNT"

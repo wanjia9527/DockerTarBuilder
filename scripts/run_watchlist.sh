@@ -67,7 +67,7 @@ get_image_digest() {
   local -a gflags=("$@")
   if [[ "$platform" == "all" ]]; then
     local raw_manifest hex
-    if raw_manifest="$("$SKOPEO_BIN" inspect --raw --retry-times 3 "docker://${ref}" 2>/dev/null)"; then
+    if raw_manifest="$("$SKOPEO_BIN" inspect --raw --retry-times 3 "docker://${ref}" 2>/dev/null)" && [[ -n "$raw_manifest" ]]; then
       hex="$(printf '%s' "$raw_manifest" | sha256sum | awk '{print $1}')"
       printf 'sha256:%s' "$hex"
     fi
@@ -126,7 +126,7 @@ skipped=0
 would_sync=0
 
 for (( i = 0; i < item_count; i++ )); do
-  enabled="$(printf '%s' "$watchlist_json" | jq -r --argjson idx "$i" 'if (.images[$idx].enabled // true) then "true" else "false" end')"
+  enabled="$(printf '%s' "$watchlist_json" | jq -r --argjson idx "$i" 'if (.images[$idx].enabled == false) then "false" else "true" end')"
   source_img="$(trim_str "$(printf '%s' "$watchlist_json" | jq -r --argjson idx "$i" '.images[$idx].source // ""')")"
   if [[ "$enabled" != "true" ]]; then
     printf 'Skipping disabled watchlist entry: %s\n' "$source_img"
