@@ -19,7 +19,7 @@ jobs:
       - name: Install lint and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck pigz zstd jq
+          sudo apt-get install -y --no-install-recommends shellcheck pigz zstd jq skopeo
 
       - name: Install actionlint
         run: |

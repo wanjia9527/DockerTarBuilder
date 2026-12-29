@@ -1,0 +1,63 @@
+name: "🔍 Inspect Docker Image (Platforms / Size / Tags / CVE)"
+run-name: "Inspect [tags=${{ inputs.list_tags }}, cve=${{ inputs.scan_vulnerabilities }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      docker_images:
+        description: 'Docker image(s), comma/newline/中文逗号 separated, file:..., or url:https://...'
+        required: true
+        type: string
+        default: 'alpine:latest'
+      list_tags:
+        description: 'List latest available tags from the registry (up to 30)'
+        required: false
+        type: boolean
+        default: false
+      scan_vulnerabilities:
+        description: 'Run Trivy HIGH/CRITICAL vulnerability scan'
+        required: false
+        type: boolean
+        default: false
+      scan_platform:
+        description: 'Platform to scan when scan_vulnerabilities=true'
+        required: false
+        type: choice
+        default: 'linux/amd64'
+        options:
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/arm/v7'
+          - 'linux/386'
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install skopeo and jq
+        run: |
+          pkgs=()
+          command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Inspect image(s)
+        env:
+          DOCKER_IMAGES: ${{ inputs.docker_images }}
+          LIST_TAGS: ${{ inputs.list_tags }}
+          SCAN_VULNERABILITIES: ${{ inputs.scan_vulnerabilities }}
+          SCAN_PLATFORM: ${{ inputs.scan_platform }}
+          SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: ./scripts/inspect_images.sh

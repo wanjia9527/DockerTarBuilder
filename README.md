@@ -8,58 +8,63 @@
 
 [中文说明 (README_CN.md)](README_CN.md) | English
 
-A modernized GitHub Actions toolkit to **package offline Docker image archives**, **mirror images to GHCR or custom registries**, **cross-build Dockerfiles**, and **maintain GitHub Release assets** — running on `ubuntu-24.04` with Node 24 actions.
+A modernized GitHub Actions toolkit to **package offline Docker/OCI image archives**, **inspect manifests & CVEs**, **mirror images on demand or on a smart-digest schedule**, **cross-build Dockerfiles (including inline)**, and **maintain GitHub Release assets** — running on `ubuntu-24.04` with Node 24 actions.
 
-## Key Upgrades in v2
+## Key Features
 
-- **Modern & Secure Workflows**: Upgraded from `ubuntu-22.04` / Node 20 actions to `ubuntu-24.04`, `actions/checkout@v7`, `actions/upload-artifact@v7`, `softprops/action-gh-release@v3`, and `docker/*-action@v4`. Explicit least-privilege `permissions:` and strict `env:` input binding (no shell injection).
-- **Streaming Multi-Core Compression**: Pipes `docker save` directly into multi-core `pigz` (`.tar.gz`), `zstd` (`.tar.zst`), or uncompressed `.tar` — eliminating the intermediate `.tar` file and cutting peak disk usage and build time dramatically.
-- **Runner Disk Cleanup**: Frees ~25–30 GiB of unused preinstalled toolchains on GitHub runners and removes pulled images after archiving.
-- **>2 GiB Auto-Split for Releases**: Automatically splits oversized archives at `split_size_mb` (default `1900` MiB) so large images fit GitHub Release's 2 GiB per-asset limit, with ready-to-paste `cat *.part* | docker load` commands.
-- **Direct Single-File Artifact Download**: Uses `actions/upload-artifact@v7` with `archive: false` for single-file runs so you download `.tar.gz`/`.tar.zst` directly without a `.zip` wrapper; multi-file zips use `compression-level: 0`.
-- **Smart Input & Compose Support**: Accepts English/Chinese commas, spaces, newlines, whitespace trimming, deduplication, and workspace-confined `file:examples/images.txt` or `file:examples/docker-compose.yml` inputs.
-- **Merged Shared-Layer Archives**: Optionally save multiple images into one archive so shared base layers are stored only once.
-- **Diagnostics & Reports**: Pre-failure manifest platform inspection on pull errors, plus rich `$GITHUB_STEP_SUMMARY` and Release notes with sizes, SHA256 checksums, and tailored load commands.
+- **Modern & Secure Workflows**: `ubuntu-24.04`, Node 24 actions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `softprops/action-gh-release@v3`, `docker/*-action@v4`), explicit least-privilege `permissions:`, strict `env:` input binding, SSRF-safe HTTPS URL checks, and shell-injection allowlists.
+- **Dual Export Engines & OCI Format**: Choose `docker` (default, supports multi-image merge), `skopeo-docker-archive` (bypasses Docker daemon completely for lower disk footprint), or `skopeo-oci-archive` (for Podman / nerdctl / containerd).
+- **Streaming Multi-Core Compression**: Pipes directly into multi-core `pigz` (`.tar.gz`), `zstd` (`.tar.zst`), or uncompressed `.tar`, removing intermediate `.tar` files.
+- **>2 GiB Auto-Split & Universal `load-images.sh`**: Oversized Release archives split automatically at `split_size_mb` (default `1900` MiB). Release and multi-file Artifact outputs include `SHA256SUMS.txt` and an executable `load-images.sh` that verifies checksums and loads standalone or split archives automatically.
+- **Direct Single-File Artifact Download**: Single-file Artifact runs use `actions/upload-artifact@v7` with `archive: false` (no `.zip` wrapper); multi-file zips use `compression-level: 0`.
+- **Smart Input, Remote URLs & Retagging**: Accepts English/Chinese commas, spaces, newlines, deduplication, workspace-confined `file:examples/images.txt` / `file:examples/docker-compose.yml`, public `url:https://...` Compose/list URLs, and `src=>dst` retagging (e.g. `nginx:alpine=>my-nginx:v1`).
+- **Pre-Flight Inspection & Trivy CVE Scan**: Inspect supported platforms, exact compressed download sizes, >1900 MiB split warnings, available tags, and optional `CRITICAL`/`HIGH` vulnerability summaries before downloading.
+- **Scheduled Watchlist Mirroring & Cleanup**: Maintain `watchlist.yml` for daily smart-digest syncing (skips unchanged digests) and weekly Release asset pruning, both safely opt-in via repository variables.
 
-## Workflows
+## Workflows (7)
 
 | Workflow | Purpose |
 | --- | --- |
-| **🐳 Build Docker Image Tar (Release / Artifact)** (`build-docker-tar.yml`) | Unified workflow replacing the old 6 per-arch YAML files. Supports `linux/amd64`, `linux/arm64`, `linux/arm/v7`, `linux/arm/v6`, `linux/386`, `linux/riscv64`, multi-platform, or custom platforms; `gzip`/`zstd`/`none`; merge mode; auto-split; Release or Artifact output. |
-| **🚀 Sync Docker Images to Registry (GHCR / Custom)** (`sync-to-registry.yml`) | Uses `skopeo` to mirror images directly to **GHCR** (zero-config via `GITHUB_TOKEN`) or any private/cloud registry (ACR, Harbor, etc.) with optional `--all` multi-arch manifest copy and lowercase OCI normalization. |
-| **🛠️ Build Offline Image from Dockerfile / Git Repo** (`build-dockerfile.yml`) | Cross-builds a Dockerfile from an external Git repository or a path in this repo via QEMU + Buildx v4, then packages it as a Release or Artifact. |
-| **🧹 Cleanup Old Release Assets** (`cleanup-releases.yml`) | Cleans old `DockerTarBuilder-*` Release assets older than N days while preserving the newest `keep_latest_n` assets per tag. Defaults to `dry_run: true`. |
-| **✅ CI Lint & Test** (`ci.yml`) | Runs `bash -n`, `shellcheck`, `actionlint`, and unit + real Docker end-to-end integration tests on pushes and PRs. |
+| **🐳 Build Docker Image Tar (Release / Artifact)** (`build-docker-tar.yml`) | Unified packager supporting multi-platform/custom architectures, `docker`/`skopeo-docker-archive`/`skopeo-oci-archive`, `gzip`/`zstd`/`none`, `src=>dst` retag, `file:`/`url:`, merge mode, auto-split, `load-images.sh` + `SHA256SUMS.txt`, and optional `GH_PROXY_PREFIX` download commands. |
+| **🔍 Inspect Docker Image** (`inspect-image.yml`) | Shows multi-arch platforms, compressed sizes, >1900 MiB split warnings, optional latest tags (up to 30), and optional Trivy HIGH/CRITICAL CVE scan report. |
+| **🚀 Sync Docker Images to Registry** (`sync-to-registry.yml`) | Uses `skopeo` (with canonical global `--override-*` flags) to mirror images to **GHCR** or custom registries, supporting `--all` multi-arch and `src=>dst` custom destinations. |
+| **⏰ Scheduled Watchlist Sync** (`scheduled-sync.yml`) | Daily smart-digest sync driven by [`watchlist.yml`](watchlist.yml). Skips unchanged images unless `force_sync=true`. Automatic schedule requires `AUTO_SYNC_ENABLED=true`. |
+| **🛠️ Build Offline Image from Dockerfile / Git Repo** (`build-dockerfile.yml`) | Cross-builds via QEMU + Buildx v4 from `git_repo`, `repo_path`, or `inline` Dockerfile text (supports `\n` escapes or `base64:...`). |
+| **🧹 Cleanup Old Release Assets** (`cleanup-releases.yml`) | Manual (`dry_run: true` default) or weekly scheduled cleanup of `DockerTarBuilder-*` Release assets, preserving `keep_latest_n`. Automatic schedule requires `AUTO_CLEANUP_ENABLED=true`. |
+| **✅ CI Lint & Test** (`ci.yml`) | Runs `bash -n`, `shellcheck -S warning`, `actionlint`, and full unit + real Docker/skopeo offline integration tests on pushes and PRs. |
 
-## Quick Usage
+## Quick Examples
 
-### 1. Package images to Release or Artifact
-Open **Actions → 🐳 Build Docker Image Tar (Release / Artifact) → Run workflow**:
-- **Single or multiple images**: `alpine:latest, nginx:alpine` (also accepts `，`, spaces, or newlines)
-- **From a file in your repo**: `file:examples/images.txt` or `file:examples/docker-compose.yml`
-- **Load offline image**:
-  ```bash
-  # Standard (.tar.gz / .tar / modern Docker .tar.zst)
-  docker load -i alpine_latest-amd64.tar.gz
+```text
+# Multiple images with Chinese/English commas and retagging
+alpine:latest，nginx:alpine=>my-nginx:v1
 
-  # Older Docker without native zstd support
-  zstd -dc alpine_latest-amd64.tar.zst | docker load
+# From repository file or remote HTTPS URL
+file:examples/docker-compose.yml
+url:https://raw.githubusercontent.com/owner/repo/main/docker-compose.yml
+```
 
-  # Split archive (>1900 MiB)
-  cat model_latest-amd64.tar.gz.part* | docker load
-  ```
+Load offline images using the generated helper script:
+```bash
+bash load-images.sh               # verifies SHA256SUMS.txt & loads standalone/split archives
+bash load-images.sh --dry-run     # preview commands without executing docker load
+```
 
-### 2. Optional Repository Secrets
+## Optional Secrets & Repository Variables
 
-Configure these under **Settings → Secrets and variables → Actions** only if you need private registries or custom mirror targets:
+Configure under **Settings → Secrets and variables → Actions**:
 
-| Secret | Used By | Purpose |
+| Name | Type | Purpose |
 | --- | --- | --- |
-| `DOCKER_USERNAME` / `DOCKER_PASSWORD` | Build & Sync & Dockerfile | Pull private images or avoid Docker Hub anonymous rate limits |
-| `DOCKER_REGISTRY` | Build & Sync & Dockerfile | Optional source registry host (defaults to `docker.io`; also supports repo variable) |
-| `TARGET_REGISTRY` | Sync (`custom` mode) | Destination registry host (e.g. `registry.cn-hangzhou.aliyuncs.com`) |
-| `TARGET_NAMESPACE` | Sync (`custom` mode) | Default destination namespace/org (can be overridden by workflow input) |
-| `TARGET_USERNAME` / `TARGET_PASSWORD` | Sync (`custom` mode) | Destination registry login credentials |
+| `DOCKER_USERNAME` / `DOCKER_PASSWORD` | Secret | Pull private images or avoid Docker Hub anonymous rate limits |
+| `DOCKER_REGISTRY` | Secret / Var | Source registry host (defaults to `docker.io`) |
+| `TARGET_REGISTRY` / `TARGET_NAMESPACE` / `TARGET_USERNAME` / `TARGET_PASSWORD` | Secret | Destination credentials for `custom` registry mirroring & watchlist sync |
+| `GH_PROXY_PREFIX` | Variable | Optional download proxy prefix added to `curl -LO` commands in Release notes (e.g. `https://gh-proxy.com/`) |
+| `SKIP_FREE_DISK_SPACE` | Variable | Set `true` to skip runner toolchain cleanup |
+| `AUTO_SYNC_ENABLED` | Variable | Set `true` to enable daily scheduled `scheduled-sync.yml` runs |
+| `WATCHLIST_PATH` / `WATCHLIST_TARGET_REGISTRY` | Variable | Override default `watchlist.yml` path or `ghcr.io` target for scheduled sync |
+| `AUTO_CLEANUP_ENABLED` | Variable | Set `true` to enable weekly scheduled `cleanup-releases.yml` runs |
+| `CLEANUP_TAG_NAME` / `CLEANUP_OLDER_THAN_DAYS` / `CLEANUP_KEEP_LATEST_N` | Variable | Override defaults (`all` / `30` / `5`) for weekly scheduled cleanup |
 
 ## Local Testing
 
@@ -72,4 +77,4 @@ actionlint
 
 ## Credits & License
 
-Originally forked from [wukongdaily/DockerTarBuilder](https://github.com/wukongdaily/DockerTarBuilder) and completely modernized in v2. Licensed under the [GNU General Public License v3.0](LICENSE).
+Originally forked from [wukongdaily/DockerTarBuilder](https://github.com/wukongdaily/DockerTarBuilder) and thoroughly modernized in v2. Licensed under the [GNU General Public License v3.0](LICENSE).

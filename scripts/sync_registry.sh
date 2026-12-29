@@ -57,16 +57,57 @@ if [[ "$DRY_RUN" != "true" ]]; then
   fi
 fi
 
-declare -a platform_flags=()
+declare -a global_flags=()
+declare -a copy_flags=()
 if [[ "$PLATFORM" == "all" ]]; then
-  platform_flags=(--all)
+  copy_flags=(--all)
 else
-  IFS='/' read -r p_os p_arch p_variant <<< "$PLATFORM"
-  platform_flags=(--override-os "$p_os" --override-arch "$p_arch")
+  IFS=$'\t' read -r p_os p_arch p_variant < <(split_platform_parts "$PLATFORM")
+  global_flags=(--override-os "$p_os" --override-arch "$p_arch")
   if [[ -n "${p_variant-}" ]]; then
-    platform_flags+=(--override-variant "$p_variant")
+    global_flags+=(--override-variant "$p_variant")
   fi
 fi
+
+resolve_sync_dest() {
+  local src_img="$1"
+  local dst_override="$2"
+  if [[ "$dst_override" == "$src_img" ]]; then
+    compute_target_image "$src_img" "$TARGET_REGISTRY" "$TARGET_NAMESPACE" "$PRESERVE_PATH"
+    return 0
+  fi
+
+  local name_part="$dst_override"
+  local suffix=""
+  if [[ "$name_part" == *"@"* ]]; then
+    suffix="@${name_part#*@}"
+    name_part="${name_part%%@*}"
+  else
+    local last_segment="${name_part##*/}"
+    if [[ "$last_segment" == *":"* ]]; then
+      suffix=":${last_segment##*:}"
+      name_part="${name_part%:*}"
+    else
+      suffix=":latest"
+    fi
+  fi
+
+  if [[ "$name_part" == *"/"* ]]; then
+    local first_segment="${name_part%%/*}"
+    if [[ "$first_segment" == *"."* || "$first_segment" == *":"* || "$first_segment" == "localhost" ]]; then
+      local rest="${name_part#*/}"
+      printf '%s/%s%s' "$(to_lower "$first_segment")" "$(to_lower "$rest")" "$suffix"
+      return 0
+    fi
+  fi
+
+  local reg_lower ns_lower
+  reg_lower="$(to_lower "${TARGET_REGISTRY%/}")"
+  ns_lower="$(to_lower "${TARGET_NAMESPACE#/}")"
+  ns_lower="${ns_lower%/}"
+  name_part="$(to_lower "${name_part#/}")"
+  printf '%s/%s/%s%s' "$reg_lower" "$ns_lower" "$name_part" "$suffix"
+}
 
 summary_file="${META_DIR}/sync-summary.md"
 {
@@ -79,19 +120,20 @@ summary_file="${META_DIR}/sync-summary.md"
 } > "$summary_file"
 
 declare -a pull_commands=()
-for image in "${images[@]}"; do
-  dest="$(compute_target_image "$image" "$TARGET_REGISTRY" "$TARGET_NAMESPACE" "$PRESERVE_PATH")"
-  printf 'Syncing %s -> %s (platform: %s)\n' "$image" "$dest" "$PLATFORM"
+for entry in "${images[@]}"; do
+  IFS=$'\t' read -r src_img dst_override < <(split_image_retag "$entry")
+  dest="$(resolve_sync_dest "$src_img" "$dst_override")"
+  printf 'Syncing %s -> %s (platform: %s)\n' "$src_img" "$dest" "$PLATFORM"
   if [[ "$DRY_RUN" == "true" ]]; then
-    printf '[DRY RUN] %s copy --retry-times 3 %s docker://%s docker://%s\n' \
-      "$SKOPEO_BIN" "${platform_flags[*]}" "$image" "$dest"
+    printf '[DRY RUN] %s %s copy --retry-times 3 %s docker://%s docker://%s\n' \
+      "$SKOPEO_BIN" "${global_flags[*]}" "${copy_flags[*]}" "$src_img" "$dest"
     status="dry-run"
   else
-    "$SKOPEO_BIN" copy --retry-times 3 "${platform_flags[@]}" "docker://${image}" "docker://${dest}"
+    "$SKOPEO_BIN" "${global_flags[@]}" copy --retry-times 3 "${copy_flags[@]}" "docker://${src_img}" "docker://${dest}"
     status="synced"
   fi
-  printf '| `%s` | `%s` | %s |\n' "$image" "$dest" "$status" >> "$summary_file"
-  pull_commands+=("docker pull ${dest}"$'\n'"docker tag ${dest} ${image}")
+  printf '| `%s` | `%s` | %s |\n' "$src_img" "$dest" "$status" >> "$summary_file"
+  pull_commands+=("docker pull ${dest}"$'\n'"docker tag ${dest} ${src_img}")
 done
 
 {

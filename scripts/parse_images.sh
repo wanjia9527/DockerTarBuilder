@@ -95,6 +95,17 @@ extract_text_images() {
   done < "$file_path"
 }
 
+declare -a tmp_files=()
+cleanup_tmp() {
+  local f
+  for f in "${tmp_files[@]-}"; do
+    if [[ -n "$f" ]]; then
+      rm -f "$f"
+    fi
+  done
+}
+trap cleanup_tmp EXIT
+
 # Normalize separators: Chinese comma, tab, newline -> comma (do NOT split on ';').
 normalized="${raw_input//，/,}"
 normalized="${normalized//$'\n'/,}"
@@ -139,6 +150,33 @@ for token in "${raw_tokens[@]}"; do
         [[ -z "$img" ]] && continue
         candidate_refs+=("$img")
       done
+    elif [[ "$sub" == url:* ]]; then
+      remote_url="$(trim_str "${sub#url:}")"
+      if ! validate_https_url "$remote_url"; then
+        printf 'Error: invalid or disallowed remote URL (must be public https://): %s\n' "$remote_url" >&2
+        exit 1
+      fi
+      tmp_dl="$(mktemp)"
+      tmp_files+=("$tmp_dl")
+      curl_cmd="${CURL_BIN:-curl}"
+      if ! "$curl_cmd" -fsSL --proto '=https' --max-time 30 --max-filesize 2097152 -o "$tmp_dl" -- "$remote_url"; then
+        printf 'Error: failed to download remote image list: %s\n' "$remote_url" >&2
+        exit 1
+      fi
+      url_path="${remote_url%%\?*}"
+      url_path="${url_path%%\#*}"
+      lower_url_path="$(to_lower "$url_path")"
+      if [[ "$lower_url_path" == *.yml || "$lower_url_path" == *.yaml ]] || grep -qE '^services:[[:space:]]*(#.*)?$' "$tmp_dl"; then
+        extracted_raw="$(extract_compose_images "$tmp_dl")"
+      else
+        extracted_raw="$(extract_text_images "$tmp_dl")"
+      fi
+      mapfile -t extracted <<< "$extracted_raw"
+      for img in "${extracted[@]}"; do
+        img="$(trim_str "$img")"
+        [[ -z "$img" ]] && continue
+        candidate_refs+=("$img")
+      done
     else
       candidate_refs+=("$sub")
     fi
@@ -152,7 +190,7 @@ for ref in "${candidate_refs[@]}"; do
     printf 'Error: unresolved variable placeholder in image reference: %s\n' "$ref" >&2
     exit 1
   fi
-  if ! validate_image_ref "$ref"; then
+  if ! validate_image_entry "$ref"; then
     printf 'Error: invalid Docker image reference: %s\n' "$ref" >&2
     exit 1
   fi

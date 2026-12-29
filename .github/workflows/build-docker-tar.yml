@@ -1,11 +1,11 @@
 name: "🐳 Build Docker Image Tar (Release / Artifact)"
-run-name: "Build [${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
+run-name: "Build [${{ inputs.platform }} -> ${{ inputs.output_mode }} / ${{ inputs.export_mode }}]"
 
 on:
   workflow_dispatch:
     inputs:
       docker_images:
-        description: 'Docker image(s), comma/newline/中文逗号 separated, or file:examples/images.txt'
+        description: 'Images (comma/newline/中文逗号, src=>dst retag, file:..., or url:https://...)'
         required: true
         type: string
         default: 'alpine:latest'
@@ -45,6 +45,15 @@ on:
           - 'gzip'
           - 'zstd'
           - 'none'
+      export_mode:
+        description: 'Export engine & archive format (skopeo bypasses Docker daemon; oci-archive for podman/containerd)'
+        required: true
+        type: choice
+        default: 'docker'
+        options:
+          - 'docker'
+          - 'skopeo-docker-archive'
+          - 'skopeo-oci-archive'
       merge_images:
         description: 'Save multiple images into a single archive to share base layers'
         required: false
@@ -65,11 +74,6 @@ on:
         required: false
         type: string
         default: '7'
-      free_disk_space:
-        description: 'Remove unused runner toolchains to free ~25-30 GiB for large images'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -82,18 +86,22 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Free runner disk space
-        if: ${{ inputs.free_disk_space }}
+        if: ${{ vars.SKIP_FREE_DISK_SPACE != 'true' }}
         run: ./scripts/free_disk_space.sh
 
-      - name: Install compression tools
+      - name: Install compression and export tools
         env:
           COMPRESSION: ${{ inputs.compression }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
         run: |
           pkgs=()
           if [[ "$COMPRESSION" == "gzip" ]]; then
             command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
           elif [[ "$COMPRESSION" == "zstd" ]]; then
             command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          fi
+          if [[ "$EXPORT_MODE" != "docker" ]]; then
+            command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
           fi
           if (( ${#pkgs[@]} > 0 )); then
             sudo apt-get update
@@ -128,6 +136,7 @@ jobs:
           CUSTOM_PLATFORM: ${{ inputs.custom_platform }}
           OUTPUT_MODE: ${{ inputs.output_mode }}
           COMPRESSION: ${{ inputs.compression }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
           MERGE_IMAGES: ${{ inputs.merge_images }}
           SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -142,11 +151,31 @@ jobs:
           else
             export PLATFORMS="$PLATFORM"
           fi
+          case "$EXPORT_MODE" in
+            docker)
+              export EXPORT_ENGINE="docker"
+              export ARCHIVE_FORMAT="docker-archive"
+              ;;
+            skopeo-docker-archive)
+              export EXPORT_ENGINE="skopeo"
+              export ARCHIVE_FORMAT="docker-archive"
+              ;;
+            skopeo-oci-archive)
+              export EXPORT_ENGINE="skopeo"
+              export ARCHIVE_FORMAT="oci-archive"
+              ;;
+            *)
+              printf 'Error: unsupported export_mode: %s\n' "$EXPORT_MODE" >&2
+              exit 1
+              ;;
+          esac
           ./scripts/package_images.sh
 
-      - name: Generate build summary and release notes
+      - name: Generate build summary, release notes, and load-images.sh
         env:
           META_DIR: build-meta
+          OUTPUT_DIR: dist
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
         run: ./scripts/render_report.sh
 
       - name: Publish GitHub Release
