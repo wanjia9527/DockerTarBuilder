@@ -1,5 +1,5 @@
-name: "🧹 Cleanup Old Release Assets"
-run-name: "Cleanup [${{ inputs.tag_name || 'auto' }}]"
+name: "🧹 清理旧版 Release 资产"
+run-name: "清理 [${{ inputs.tag_name || 'auto' }}]"
 
 on:
   schedule:
@@ -7,22 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag to clean ("all" matches DockerTarBuilder-* releases)'
+        description: '要清理的 Release 标签（"all" 匹配全部 DockerTarBuilder-* 发布）'
         required: true
         type: string
         default: 'all'
       older_than_days:
-        description: 'Delete assets older than this many days'
+        description: '删除超过多少天的历史资产'
         required: true
         type: string
         default: '30'
       keep_latest_n:
-        description: 'Always keep at least the newest N assets per release'
+        description: '每个 Release 至少保留最新的 N 个资产'
         required: true
         type: string
         default: '5'
       dry_run:
-        description: 'Preview deletions without actually removing assets'
+        description: '仅预览将要删除的资产，不实际删除'
         required: true
         type: boolean
         default: true
@@ -35,10 +35,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_CLEANUP_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Clean up old release assets
+      - name: 清理历史 Release 资产
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}

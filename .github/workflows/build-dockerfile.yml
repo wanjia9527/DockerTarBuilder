@@ -1,11 +1,11 @@
-name: "🛠️ Build Offline Image from Dockerfile / Git Repo"
+name: "🛠️ 从 Dockerfile / Git 仓库构建离线镜像"
 run-name: "Dockerfile [${{ inputs.source_mode }} / ${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
 
 on:
   workflow_dispatch:
     inputs:
       source_mode:
-        description: 'Build source: git_repo, repo_path, or inline Dockerfile text/base64:'
+        description: '构建来源：git_repo（外部仓库）、repo_path（本仓库路径）或 inline（内联 Dockerfile/base64:）'
         required: true
         type: choice
         default: 'git_repo'
@@ -14,32 +14,32 @@ on:
           - 'repo_path'
           - 'inline'
       git_url_or_dockerfile:
-        description: 'Git URL (git_repo mode) OR inline Dockerfile text (supports \n or base64:...)'
+        description: 'Git 仓库地址（git_repo 模式）或内联 Dockerfile 内容（支持 \n 换行或 base64:...）'
         required: false
         type: string
         default: ''
       git_ref:
-        description: 'Optional Git branch or tag when source_mode=git_repo'
+        description: '可选 Git 分支或标签（仅 git_repo 模式生效）'
         required: false
         type: string
         default: ''
       dockerfile_path:
-        description: 'Relative path to Dockerfile within source root'
+        description: 'Dockerfile 相对于源码根目录的路径'
         required: false
         type: string
         default: 'Dockerfile'
       context_path:
-        description: 'Relative path to build context within source root'
+        description: '构建上下文相对于源码根目录的路径'
         required: false
         type: string
         default: '.'
       image_name:
-        description: 'Output image tag (e.g. myapp:v1.0)'
+        description: '输出镜像名称与标签（如 myapp:v1.0）'
         required: true
         type: string
         default: 'custom-app:latest'
       platform:
-        description: 'Target platform for cross-architecture build'
+        description: '跨架构构建目标平台'
         required: true
         type: choice
         default: 'linux/amd64'
@@ -51,7 +51,7 @@ on:
           - 'linux/386'
           - 'linux/riscv64'
       output_mode:
-        description: 'Delivery target: release or artifact'
+        description: '输出方式：release 或 artifact'
         required: true
         type: choice
         default: 'release'
@@ -59,7 +59,7 @@ on:
           - 'release'
           - 'artifact'
       compression:
-        description: 'Archive compression format'
+        description: '归档压缩格式'
         required: true
         type: choice
         default: 'gzip'
@@ -68,7 +68,7 @@ on:
           - 'zstd'
           - 'none'
       build_args:
-        description: 'Optional build args (comma or newline separated KEY=VALUE)'
+        description: '可选构建参数（逗号或换行分隔的 KEY=VALUE）'
         required: false
         type: string
         default: ''
@@ -80,13 +80,13 @@ jobs:
   build_dockerfile:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Free runner disk space
+      - name: 清理 Runner 磁盘空间
         run: ./scripts/free_disk_space.sh
 
-      - name: Install compression tools
+      - name: 安装压缩工具
         env:
           COMPRESSION: ${{ inputs.compression }}
         run: |
@@ -101,13 +101,13 @@ jobs:
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
-      - name: Set up QEMU
+      - name: 配置 QEMU 跨架构仿真
         uses: docker/setup-qemu-action@v4
 
-      - name: Set up Docker Buildx
+      - name: 配置 Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Check optional registry credentials
+      - name: 检查可选镜像仓库登录凭据
         id: docker_creds
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
@@ -119,7 +119,7 @@ jobs:
             printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Login to source registry (optional)
+      - name: 登录源镜像仓库（可选）
         if: ${{ steps.docker_creds.outputs.enabled == 'true' }}
         uses: docker/login-action@v4
         with:
@@ -127,7 +127,7 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build and package Dockerfile image
+      - name: 构建并打包 Dockerfile 镜像
         id: pkg
         env:
           SOURCE_MODE: ${{ inputs.source_mode }}
@@ -145,7 +145,7 @@ jobs:
           GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
         run: ./scripts/build_dockerfile.sh
 
-      - name: Publish GitHub Release
+      - name: 发布到 GitHub Release
         if: ${{ inputs.output_mode == 'release' }}
         uses: softprops/action-gh-release@v3
         with:
@@ -156,7 +156,7 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: true
 
-      - name: Upload single artifact directly (no zip wrapper)
+      - name: 上传单文件 Artifact（无 zip 包裹，直接下载）
         if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
         uses: actions/upload-artifact@v7
         with:
@@ -165,7 +165,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload multiple artifacts (zip without double compression)
+      - name: 上传多文件 Artifact（zip 零压缩率，避免重复压缩）
         if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
         uses: actions/upload-artifact@v7
         with:

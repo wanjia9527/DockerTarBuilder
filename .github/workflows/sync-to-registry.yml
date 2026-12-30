@@ -1,16 +1,16 @@
-name: "🚀 Sync Docker Images to Registry (GHCR / Custom)"
-run-name: "Sync [${{ inputs.target_registry }} / ${{ inputs.platform }}]"
+name: "🚀 转存镜像到仓库（GHCR / 自定义 Registry）"
+run-name: "转存 [${{ inputs.target_registry }} / ${{ inputs.platform }}]"
 
 on:
   workflow_dispatch:
     inputs:
       docker_images:
-        description: 'Docker image(s), comma/newline/中文逗号 separated, or file:examples/images.txt'
+        description: 'Docker 镜像（支持中英文逗号/换行、src=>dst 重命名或 file:examples/images.txt）'
         required: true
         type: string
         default: 'alpine:latest'
       target_registry:
-        description: 'Destination registry (ghcr.io uses GITHUB_TOKEN; custom uses TARGET_* secrets)'
+        description: '目标仓库（ghcr.io 使用 GITHUB_TOKEN；custom 使用 TARGET_* Secrets）'
         required: true
         type: choice
         default: 'ghcr.io'
@@ -18,12 +18,12 @@ on:
           - 'ghcr.io'
           - 'custom'
       target_namespace:
-        description: 'Destination namespace/owner (defaults to repo owner for ghcr.io, or TARGET_NAMESPACE secret)'
+        description: '目标命名空间（ghcr.io 默认仓库拥有者，custom 默认读取 TARGET_NAMESPACE）'
         required: false
         type: string
         default: ''
       platform:
-        description: 'Platform to mirror (all copies full multi-arch manifest list)'
+        description: '同步平台（all 表示完整同步多架构 manifest 列表）'
         required: true
         type: choice
         default: 'all'
@@ -36,7 +36,7 @@ on:
           - 'linux/386'
           - 'linux/riscv64'
       preserve_path:
-        description: 'Keep nested repository path (true) or flatten "/" to "-" (false)'
+        description: '保留多级仓库路径（true）还是将 "/" 扁平化为 "-"（false）'
         required: false
         type: boolean
         default: false
@@ -49,17 +49,17 @@ jobs:
   sync_images:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Install skopeo
+      - name: 安装 skopeo
         run: |
           if ! command -v skopeo >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends skopeo
           fi
 
-      - name: Mirror images with skopeo
+      - name: 使用 skopeo 转存镜像
         env:
           DOCKER_IMAGES: ${{ inputs.docker_images }}
           INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
