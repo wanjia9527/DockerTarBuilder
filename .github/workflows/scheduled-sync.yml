@@ -1,5 +1,5 @@
-name: "⏰ Scheduled Watchlist Sync (Smart Digest Check)"
-run-name: "Watchlist Sync [${{ inputs.target_registry || 'auto' }}]"
+name: "⏰ 定时订阅同步（智能 Digest 对比）"
+run-name: "订阅同步 [${{ inputs.target_registry || 'auto' }}]"
 
 on:
   schedule:
@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       watchlist_path:
-        description: 'Path to watchlist YAML file in repository'
+        description: '仓库内的订阅清单 YAML 文件路径'
         required: false
         type: string
         default: 'watchlist.yml'
       target_registry:
-        description: 'Destination registry (ghcr.io uses GITHUB_TOKEN; custom uses TARGET_* secrets)'
+        description: '目标仓库（ghcr.io 使用 GITHUB_TOKEN；custom 使用 TARGET_* Secrets）'
         required: false
         type: choice
         default: 'ghcr.io'
@@ -20,12 +20,12 @@ on:
           - 'ghcr.io'
           - 'custom'
       force_sync:
-        description: 'Force copy even when destination digest already matches source'
+        description: '即使目标镜像 Digest 已一致也强制重新同步'
         required: false
         type: boolean
         default: false
       dry_run:
-        description: 'Preview sync actions without copying images'
+        description: '仅预览同步操作，不实际复制镜像'
         required: false
         type: boolean
         default: false
@@ -39,10 +39,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_SYNC_ENABLED == 'true' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Install skopeo and jq
+      - name: 安装 skopeo 与 jq
         run: |
           pkgs=()
           command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
@@ -52,7 +52,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
-      - name: Run watchlist sync
+      - name: 执行订阅清单同步
         env:
           INPUT_WATCHLIST_PATH: ${{ inputs.watchlist_path }}
           INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}

@@ -1,4 +1,4 @@
-name: "✅ CI Lint & Test"
+name: "✅ CI 静态检查与测试"
 
 on:
   push:
@@ -13,28 +13,28 @@ jobs:
   lint_and_test:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Install lint and test dependencies
+      - name: 安装检查与测试依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck pigz zstd jq skopeo
 
-      - name: Install actionlint
+      - name: 安装 actionlint
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           sudo mv ./actionlint /usr/local/bin/actionlint
           actionlint -version
 
-      - name: Syntax check shell scripts
+      - name: Shell 脚本语法检查
         run: bash -n scripts/*.sh tests/*.sh
 
-      - name: ShellCheck
+      - name: 运行 ShellCheck
         run: shellcheck -S warning scripts/*.sh tests/*.sh
 
-      - name: Run actionlint
+      - name: 运行 actionlint
         run: actionlint -color
 
-      - name: Run unit and Docker integration tests
+      - name: 运行单元测试与 Docker 集成测试
         run: ./tests/test_scripts.sh

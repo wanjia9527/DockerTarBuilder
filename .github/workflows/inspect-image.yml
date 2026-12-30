@@ -1,26 +1,26 @@
-name: "🔍 Inspect Docker Image (Platforms / Size / Tags / CVE)"
-run-name: "Inspect [tags=${{ inputs.list_tags }}, cve=${{ inputs.scan_vulnerabilities }}]"
+name: "🔍 镜像体检（多架构 / 体积 / Tag / CVE 扫描）"
+run-name: "体检 [tags=${{ inputs.list_tags }}, cve=${{ inputs.scan_vulnerabilities }}]"
 
 on:
   workflow_dispatch:
     inputs:
       docker_images:
-        description: 'Docker image(s), comma/newline/中文逗号 separated, file:..., or url:https://...'
+        description: 'Docker 镜像（支持中英文逗号/换行、file:... 或 url:https://...）'
         required: true
         type: string
         default: 'alpine:latest'
       list_tags:
-        description: 'List latest available tags from the registry (up to 30)'
+        description: '是否列出仓库最新可用 Tag（最多 30 个）'
         required: false
         type: boolean
         default: false
       scan_vulnerabilities:
-        description: 'Run Trivy HIGH/CRITICAL vulnerability scan'
+        description: '是否运行 Trivy 漏洞扫描（HIGH / CRITICAL）'
         required: false
         type: boolean
         default: false
       scan_platform:
-        description: 'Platform to scan when scan_vulnerabilities=true'
+        description: '漏洞扫描目标平台（仅 scan_vulnerabilities=true 时生效）'
         required: false
         type: choice
         default: 'linux/amd64'
@@ -37,10 +37,10 @@ jobs:
   inspect:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: 检出仓库代码
         uses: actions/checkout@v7
 
-      - name: Install skopeo and jq
+      - name: 安装 skopeo 与 jq
         run: |
           pkgs=()
           command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
@@ -50,7 +50,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
-      - name: Inspect image(s)
+      - name: 检查镜像信息
         env:
           DOCKER_IMAGES: ${{ inputs.docker_images }}
           LIST_TAGS: ${{ inputs.list_tags }}
