@@ -5,6 +5,7 @@
 defaults:
   platform: all
   preserve_path: false
+  export_release: false
 
 images:
   - source: alpine:latest
@@ -13,6 +14,14 @@ images:
   # - source: nginx:alpine
   #   platform: linux/amd64
   #   target_name: my-nginx:alpine
+  #   enabled: true
+  # Example with SemVer/Regex tag auto-discovery & offline release export:
+  # - source: nginx
+  #   tag_pattern: '^1\.2[0-9]+\.[0-9]+-alpine$'
+  #   max_tags: 3
+  #   platform: linux/amd64
+  #   target_name: my-nginx
+  #   export_release: true
   #   enabled: true
   # Example temporarily paused:
   # - source: redis:7-alpine

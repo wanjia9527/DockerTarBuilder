@@ -39,25 +39,28 @@ on:
         type: string
         default: 'custom-app:latest'
       platform:
-        description: 'Target platform for cross-architecture build'
+        description: 'Target platform(s) (linux/amd64,linux/arm64 runs native parallel matrix)'
         required: true
         type: choice
         default: 'linux/amd64'
         options:
           - 'linux/amd64'
           - 'linux/arm64'
+          - 'linux/amd64,linux/arm64'
           - 'linux/arm/v7'
           - 'linux/arm/v6'
           - 'linux/386'
           - 'linux/riscv64'
       output_mode:
-        description: 'Delivery target: release or artifact'
+        description: 'Delivery target: release, artifact, registry, or release+registry'
         required: true
         type: choice
         default: 'release'
         options:
           - 'release'
           - 'artifact'
+          - 'registry'
+          - 'release+registry'
       compression:
         description: 'Archive compression format'
         required: true
@@ -72,13 +75,160 @@ on:
         required: false
         type: string
         default: ''
+  workflow_call:
+    inputs:
+      source_mode:
+        description: 'Build source: git_repo, repo_path, or inline'
+        required: true
+        type: string
+      git_url_or_dockerfile:
+        description: 'Git URL or inline Dockerfile text'
+        required: false
+        type: string
+        default: ''
+      git_ref:
+        description: 'Optional Git branch or tag'
+        required: false
+        type: string
+        default: ''
+      dockerfile_path:
+        description: 'Relative path to Dockerfile'
+        required: false
+        type: string
+        default: 'Dockerfile'
+      context_path:
+        description: 'Relative path to build context'
+        required: false
+        type: string
+        default: '.'
+      image_name:
+        description: 'Output image tag'
+        required: true
+        type: string
+      platform:
+        description: 'Target platform(s)'
+        required: false
+        type: string
+        default: 'linux/amd64'
+      output_mode:
+        description: 'Delivery target: release, artifact, registry, or release+registry'
+        required: false
+        type: string
+        default: 'release'
+      compression:
+        description: 'Archive compression format'
+        required: false
+        type: string
+        default: 'gzip'
+      build_args:
+        description: 'Optional build args'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      DOCKER_REGISTRY:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+      TARGET_REGISTRY:
+        required: false
+      TARGET_USERNAME:
+        required: false
+      TARGET_PASSWORD:
+        required: false
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
-  build_dockerfile:
+  prepare:
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      is_multi: ${{ steps.plan.outputs.is_multi }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      target_image: ${{ steps.plan.outputs.target_image }}
+      push_registry: ${{ steps.plan.outputs.push_registry }}
+      save_archive: ${{ steps.plan.outputs.save_archive }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute build matrix and delivery targets
+        id: plan
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_OUTPUT_MODE: ${{ inputs.output_mode }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
+          TARGET_REGISTRY_CFG: ${{ secrets.TARGET_REGISTRY || vars.TARGET_REGISTRY || 'ghcr.io' }}
+          TARGET_NAMESPACE_CFG: ${{ vars.TARGET_NAMESPACE || github.repository_owner }}
+        run: |
+          set -euo pipefail
+          source ./scripts/image_utils.sh
+
+          norm_plat="$(to_lower "$(trim_str "$INPUT_PLATFORM")")"
+          norm_mode="$(to_lower "$(trim_str "$INPUT_OUTPUT_MODE")")"
+
+          push_registry=false
+          save_archive=false
+          case "$norm_mode" in
+            registry)
+              push_registry=true
+              ;;
+            release+registry)
+              push_registry=true
+              save_archive=true
+              ;;
+            release|artifact)
+              save_archive=true
+              ;;
+            *)
+              printf 'Error: unsupported output_mode: %s\n' "$norm_mode" >&2
+              exit 1
+              ;;
+          esac
+
+          is_multi=false
+          if [[ "$norm_plat" == "linux/amd64,linux/arm64" ]]; then
+            is_multi=true
+            matrix_json='[{"platform":"linux/amd64","runner":"ubuntu-24.04","use_qemu":false,"arch":"amd64"},{"platform":"linux/arm64","runner":"ubuntu-24.04-arm","use_qemu":false,"arch":"arm64"}]'
+            release_tag="DockerTarBuilder-MULTI"
+          elif [[ "$norm_plat" == "linux/amd64" ]]; then
+            matrix_json='[{"platform":"linux/amd64","runner":"ubuntu-24.04","use_qemu":false,"arch":"amd64"}]'
+            release_tag="$(platform_to_release_tag "$norm_plat")"
+          elif [[ "$norm_plat" == "linux/arm64" ]]; then
+            matrix_json='[{"platform":"linux/arm64","runner":"ubuntu-24.04-arm","use_qemu":false,"arch":"arm64"}]'
+            release_tag="$(platform_to_release_tag "$norm_plat")"
+          else
+            arch_suffix="$(platform_to_arch_suffix "$norm_plat")"
+            matrix_json="$(jq -cn --arg p "$norm_plat" --arg a "$arch_suffix" '[{"platform":$p,"runner":"ubuntu-24.04","use_qemu":true,"arch":$a}]')"
+            release_tag="$(platform_to_release_tag "$norm_plat")"
+          fi
+
+          target_image=""
+          if [[ "$push_registry" == "true" ]]; then
+            target_image="$(compute_target_image "$INPUT_IMAGE_NAME" "$TARGET_REGISTRY_CFG" "$TARGET_NAMESPACE_CFG" "false")"
+          fi
+
+          {
+            printf 'matrix=%s\n' "$matrix_json"
+            printf 'is_multi=%s\n' "$is_multi"
+            printf 'release_tag=%s\n' "$release_tag"
+            printf 'target_image=%s\n' "$target_image"
+            printf 'push_registry=%s\n' "$push_registry"
+            printf 'save_archive=%s\n' "$save_archive"
+          } >> "$GITHUB_OUTPUT"
+
+  build_dockerfile:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.leg.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -87,6 +237,7 @@ jobs:
         run: ./scripts/free_disk_space.sh
 
       - name: Install compression tools
+        if: ${{ needs.prepare.outputs.save_archive == 'true' }}
         env:
           COMPRESSION: ${{ inputs.compression }}
         run: |
@@ -102,12 +253,13 @@ jobs:
           fi
 
       - name: Set up QEMU
+        if: ${{ matrix.leg.use_qemu == true }}
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Check optional registry credentials
+      - name: Check optional source registry credentials
         id: docker_creds
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
@@ -127,6 +279,27 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Login to target registry
+        if: ${{ needs.prepare.outputs.push_registry == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ secrets.TARGET_REGISTRY || vars.TARGET_REGISTRY || 'ghcr.io' }}
+          username: ${{ secrets.TARGET_USERNAME || github.actor }}
+          password: ${{ secrets.TARGET_PASSWORD || github.token }}
+
+      - name: Resolve per-leg target image tag
+        id: leg_target
+        env:
+          BASE_TARGET: ${{ needs.prepare.outputs.target_image }}
+          IS_MULTI: ${{ needs.prepare.outputs.is_multi }}
+          LEG_ARCH: ${{ matrix.leg.arch }}
+        run: |
+          if [[ -n "$BASE_TARGET" && "$IS_MULTI" == "true" ]]; then
+            printf 'target_image=%s-%s\n' "$BASE_TARGET" "$LEG_ARCH" >> "$GITHUB_OUTPUT"
+          else
+            printf 'target_image=%s\n' "$BASE_TARGET" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and package Dockerfile image
         id: pkg
         env:
@@ -137,16 +310,20 @@ jobs:
           DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
           CONTEXT_PATH: ${{ inputs.context_path }}
           IMAGE_NAME: ${{ inputs.image_name }}
-          PLATFORM: ${{ inputs.platform }}
+          TARGET_IMAGE: ${{ steps.leg_target.outputs.target_image }}
+          PLATFORM: ${{ matrix.leg.platform }}
           OUTPUT_MODE: ${{ inputs.output_mode }}
           COMPRESSION: ${{ inputs.compression }}
           BUILD_ARGS: ${{ inputs.build_args }}
+          ENABLE_GHA_CACHE: 'true'
+          PUSH_BY_DIGEST: ${{ needs.prepare.outputs.is_multi }}
           WORKSPACE_ROOT: ${{ github.workspace }}
           GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: ./scripts/build_dockerfile.sh
 
-      - name: Publish GitHub Release
-        if: ${{ inputs.output_mode == 'release' }}
+      - name: Publish GitHub Release (single-arch)
+        if: ${{ needs.prepare.outputs.is_multi == 'false' && (inputs.output_mode == 'release' || inputs.output_mode == 'release+registry') }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.pkg.outputs.release_tag }}
@@ -156,8 +333,8 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: true
 
-      - name: Upload single artifact directly (no zip wrapper)
-        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
+      - name: Upload single artifact directly (single-arch, no zip wrapper)
+        if: ${{ needs.prepare.outputs.is_multi == 'false' && inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
         uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.pkg.outputs.single_file_path }}
@@ -165,11 +342,150 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload multiple artifacts (zip without double compression)
-        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
+      - name: Upload multiple artifacts (single-arch, zip without double compression)
+        if: ${{ needs.prepare.outputs.is_multi == 'false' && inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pkg.outputs.artifact_name }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload per-leg archive outputs (multi-arch)
+        if: ${{ needs.prepare.outputs.is_multi == 'true' && needs.prepare.outputs.save_archive == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: leg-dist-${{ matrix.leg.arch }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload per-leg metadata outputs (multi-arch)
+        if: ${{ needs.prepare.outputs.is_multi == 'true' && needs.prepare.outputs.save_archive == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: leg-meta-${{ matrix.leg.arch }}
+          path: build-meta/*
+          retention-days: 1
+          if-no-files-found: error
+
+  finalize:
+    needs: [prepare, build_dockerfile]
+    if: ${{ needs.prepare.outputs.is_multi == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        if: ${{ needs.prepare.outputs.push_registry == 'true' }}
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to target registry
+        if: ${{ needs.prepare.outputs.push_registry == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ secrets.TARGET_REGISTRY || vars.TARGET_REGISTRY || 'ghcr.io' }}
+          username: ${{ secrets.TARGET_USERNAME || github.actor }}
+          password: ${{ secrets.TARGET_PASSWORD || github.token }}
+
+      - name: Create multi-arch manifest list in registry
+        if: ${{ needs.prepare.outputs.push_registry == 'true' }}
+        env:
+          TARGET_IMAGE: ${{ needs.prepare.outputs.target_image }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "$TARGET_IMAGE" \
+            "${TARGET_IMAGE}-amd64" \
+            "${TARGET_IMAGE}-arm64"
+          # shellcheck disable=SC2016
+          {
+            printf '## Multi-Arch Manifest List Published\n\n'
+            printf -- '- **Manifest Image**: `%s`\n' "$TARGET_IMAGE"
+            printf -- '- **Platforms**: `linux/amd64`, `linux/arm64`\n\n'
+            printf '```bash\ndocker pull %s\n```\n' "$TARGET_IMAGE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download per-leg archive outputs
+        if: ${{ needs.prepare.outputs.save_archive == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: leg-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download per-leg metadata outputs
+        if: ${{ needs.prepare.outputs.save_archive == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: leg-meta-*
+          path: leg-meta
+
+      - name: Merge checksums, load script, and release body
+        if: ${{ needs.prepare.outputs.save_archive == 'true' }}
+        id: merge
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TARGET_IMAGE: ${{ needs.prepare.outputs.target_image }}
+        run: |
+          set -euo pipefail
+          mkdir -p build-meta dist
+          rm -f dist/SHA256SUMS.txt dist/load-images.sh
+
+          : > build-meta/SHA256SUMS.txt
+          for sum_file in leg-meta/*/SHA256SUMS.txt; do
+            if [[ -f "$sum_file" ]]; then
+              cat "$sum_file" >> build-meta/SHA256SUMS.txt
+            fi
+          done
+          cp build-meta/SHA256SUMS.txt dist/SHA256SUMS.txt
+
+          for loader in leg-meta/*/load-images.sh; do
+            if [[ -f "$loader" ]]; then
+              cp "$loader" dist/load-images.sh
+              chmod +x dist/load-images.sh
+              break
+            fi
+          done
+
+          # shellcheck disable=SC2016
+          {
+            printf '## DockerTarBuilder Multi-Arch Build Summary\n\n'
+            printf -- '- **Release Tag**: `%s`\n' "$RELEASE_TAG"
+            printf -- '- **Platforms**: `linux/amd64`, `linux/arm64`\n'
+            if [[ -n "$TARGET_IMAGE" ]]; then
+              printf -- '- **Registry Manifest**: `%s`\n' "$TARGET_IMAGE"
+            fi
+            printf '\n### SHA256 Checksums\n\n```text\n'
+            cat build-meta/SHA256SUMS.txt
+            printf '```\n'
+          } > build-meta/release-body.md
+
+          build_time_cn="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')"
+          {
+            printf 'release_name=%s Build (MULTI)\n' "$build_time_cn"
+            printf 'artifact_name=docker-multi-%s\n' "$(date -u +'%Y%m%d-%H%M%S')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish combined multi-arch GitHub Release
+        if: ${{ needs.prepare.outputs.save_archive == 'true' && (inputs.output_mode == 'release' || inputs.output_mode == 'release+registry') }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: ${{ steps.merge.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Upload combined multi-arch artifact
+        if: ${{ needs.prepare.outputs.save_archive == 'true' && inputs.output_mode == 'artifact' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.merge.outputs.artifact_name }}
           path: dist/*
           compression-level: 0
           retention-days: 7

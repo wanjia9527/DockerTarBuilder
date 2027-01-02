@@ -76,6 +76,178 @@ extract_compose_images() {
   ' "$file_path"
 }
 
+is_k8s_manifest() {
+  local file_path="$1"
+  if grep -qE '^services:[[:space:]]*(#.*)?$' "$file_path"; then
+    return 1
+  fi
+  grep -qE '^apiVersion:[[:space:]]*[^[:space:]#]+' "$file_path" \
+    && grep -qE '^kind:[[:space:]]*[^[:space:]#]+' "$file_path"
+}
+
+extract_k8s_images() {
+  local file_path="$1"
+  if [[ "${FORCE_AWK_YAML-false}" != "true" ]] && command -v yq >/dev/null 2>&1; then
+    local yq_ver jq_filter
+    jq_filter='[.. | objects | (.initContainers?, .containers?, .ephemeralContainers?) | arrays | .[]? | .image? | strings] | .[]'
+    yq_ver="$(yq --version 2>&1 || true)"
+    if printf '%s' "$yq_ver" | grep -qi 'mikefarah'; then
+      yq eval -o=json '.' "$file_path" | jq -r "$jq_filter"
+      return $?
+    else
+      yq -r "$jq_filter" "$file_path"
+      return $?
+    fi
+  fi
+
+  # Fallback pure awk parser for Kubernetes manifests (multi-doc --- supported).
+  awk '
+    /^---([[:space:]]|$)/ { in_c=0; c_indent=-1; next }
+    /^[[:space:]]*(#.*)?$/ { next }
+    {
+      match($0, /^[[:space:]]*/)
+      cur_indent = RLENGTH
+      if ($0 ~ /^[[:space:]]*(containers|initContainers|ephemeralContainers):[[:space:]]*(#.*)?$/) {
+        in_c = 1
+        c_indent = cur_indent
+        next
+      }
+      if (in_c) {
+        trimmed = substr($0, cur_indent + 1)
+        if (cur_indent < c_indent || (cur_indent == c_indent && trimmed !~ /^-[[:space:]]+/)) {
+          in_c = 0
+          c_indent = -1
+          next
+        }
+        if (trimmed ~ /^(-[[:space:]]+)?image:[[:space:]]*/) {
+          line = trimmed
+          sub(/^(-[[:space:]]+)?image:[[:space:]]*/, "", line)
+          first = substr(line, 1, 1)
+          if (first == "\"" || first == "\x27") {
+            quote = first
+            line = substr(line, 2)
+            idx = index(line, quote)
+            if (idx > 0) {
+              line = substr(line, 1, idx - 1)
+            }
+          } else {
+            sub(/[[:space:]]+#.*$/, "", line)
+          }
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+          gsub(/\r/, "", line)
+          if (line != "") {
+            print line
+          }
+        }
+      }
+    }
+  ' "$file_path"
+}
+
+extract_helm_images() {
+  local helm_spec="$1"
+  local helm_cmd="${HELM_BIN:-helm}"
+  if ! command -v "$helm_cmd" >/dev/null 2>&1; then
+    printf 'Error: helm binary not found (%s). Required for helm: tokens.\n' "$helm_cmd" >&2
+    exit 1
+  fi
+
+  local tmp_rendered
+  tmp_rendered="$(mktemp)"
+  tmp_files+=("$tmp_rendered")
+
+  if [[ "$helm_spec" == file:* ]]; then
+    local rel_path resolved
+    rel_path="$(trim_str "${helm_spec#file:}")"
+    if [[ -z "$rel_path" ]]; then
+      printf 'Error: empty path in helm:file: token.\n' >&2
+      exit 1
+    fi
+    if ! resolved="$(resolve_workspace_file "$workspace_root" "$rel_path")"; then
+      printf 'Error: helm chart path escapes workspace root or is invalid: %s\n' "$rel_path" >&2
+      exit 1
+    fi
+    if [[ ! -d "$resolved" && ! -f "$resolved" ]]; then
+      printf 'Error: referenced helm chart does not exist: %s\n' "$rel_path" >&2
+      exit 1
+    fi
+    if ! "$helm_cmd" template release "$resolved" > "$tmp_rendered"; then
+      printf 'Error: helm template failed for local chart: %s\n' "$rel_path" >&2
+      exit 1
+    fi
+  elif [[ "$helm_spec" == oci://* ]]; then
+    local oci_raw="${helm_spec#oci://}"
+    local oci_ref="$oci_raw"
+    local chart_ver=""
+    if [[ "$oci_raw" == *"@"* ]]; then
+      oci_ref="${oci_raw%%@*}"
+      chart_ver="${oci_raw#*@}"
+      if [[ -z "$chart_ver" || "$chart_ver" == *"@"* ]]; then
+        printf 'Error: invalid version in helm OCI reference: %s\n' "$helm_spec" >&2
+        exit 1
+      fi
+    fi
+    if ! validate_image_ref "$oci_ref"; then
+      printf 'Error: invalid helm OCI chart reference: %s\n' "$helm_spec" >&2
+      exit 1
+    fi
+    local -a helm_args=(template release "oci://${oci_ref}")
+    if [[ -n "$chart_ver" ]]; then
+      if [[ ! "$chart_ver" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        printf 'Error: invalid helm chart version: %s\n' "$chart_ver" >&2
+        exit 1
+      fi
+      helm_args+=(--version "$chart_ver")
+    fi
+    if ! "$helm_cmd" "${helm_args[@]}" > "$tmp_rendered"; then
+      printf 'Error: helm template failed for OCI chart: %s\n' "$helm_spec" >&2
+      exit 1
+    fi
+  elif [[ "$helm_spec" == https://* ]]; then
+    if [[ "$helm_spec" != *"#"* ]]; then
+      printf 'Error: helm:https:// token must be formatted as helm:https://<repo_url>#<chart_name>[@<version>]: %s\n' "$helm_spec" >&2
+      exit 1
+    fi
+    local repo_url="${helm_spec%%#*}"
+    local chart_spec="${helm_spec#*#}"
+    if ! validate_https_url "$repo_url"; then
+      printf 'Error: invalid or disallowed helm repository URL (must be public https://): %s\n' "$repo_url" >&2
+      exit 1
+    fi
+    local chart_name="$chart_spec"
+    local chart_ver=""
+    if [[ "$chart_spec" == *"@"* ]]; then
+      chart_name="${chart_spec%%@*}"
+      chart_ver="${chart_spec#*@}"
+      if [[ -z "$chart_ver" || "$chart_ver" == *"@"* ]]; then
+        printf 'Error: invalid version in helm chart spec: %s\n' "$chart_spec" >&2
+        exit 1
+      fi
+    fi
+    if [[ -z "$chart_name" || ! "$chart_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      printf 'Error: invalid helm chart name: %s\n' "$chart_name" >&2
+      exit 1
+    fi
+    local -a helm_args=(template release "$chart_name" --repo "$repo_url")
+    if [[ -n "$chart_ver" ]]; then
+      if [[ ! "$chart_ver" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        printf 'Error: invalid helm chart version: %s\n' "$chart_ver" >&2
+        exit 1
+      fi
+      helm_args+=(--version "$chart_ver")
+    fi
+    if ! "$helm_cmd" "${helm_args[@]}" > "$tmp_rendered"; then
+      printf 'Error: helm template failed for remote chart: %s\n' "$helm_spec" >&2
+      exit 1
+    fi
+  else
+    printf 'Error: unsupported helm: token format (expected helm:file:, helm:oci://, or helm:https://...#<chart>): %s\n' "$helm_spec" >&2
+    exit 1
+  fi
+
+  extract_k8s_images "$tmp_rendered"
+}
+
 extract_text_images() {
   local file_path="$1"
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -93,6 +265,18 @@ extract_text_images() {
       [[ -n "$item" ]] && printf '%s\n' "$item"
     done
   done < "$file_path"
+}
+
+append_extracted_refs() {
+  local extracted_raw="$1"
+  local -a extracted=()
+  mapfile -t extracted <<< "$extracted_raw"
+  local img
+  for img in "${extracted[@]}"; do
+    img="$(trim_str "$img")"
+    [[ -z "$img" ]] && continue
+    candidate_refs+=("$img")
+  done
 }
 
 declare -a tmp_files=()
@@ -124,7 +308,46 @@ for token in "${raw_tokens[@]}"; do
   for sub in "${sub_tokens[@]}"; do
     sub="$(trim_str "$sub")"
     [[ -z "$sub" ]] && continue
-    if [[ "$sub" == file:* ]]; then
+    if [[ "$sub" == helm:* ]]; then
+      helm_spec="$(trim_str "${sub#helm:}")"
+      if [[ -z "$helm_spec" ]]; then
+        printf 'Error: empty specification in helm: token.\n' >&2
+        exit 1
+      fi
+      extracted_raw="$(extract_helm_images "$helm_spec")"
+      append_extracted_refs "$extracted_raw"
+    elif [[ "$sub" == k8s:file:* ]]; then
+      rel_path="$(trim_str "${sub#k8s:file:}")"
+      if [[ -z "$rel_path" ]]; then
+        printf 'Error: empty path in k8s:file: token.\n' >&2
+        exit 1
+      fi
+      if ! resolved="$(resolve_workspace_file "$workspace_root" "$rel_path")"; then
+        printf 'Error: file path escapes workspace root or is invalid: %s\n' "$rel_path" >&2
+        exit 1
+      fi
+      if [[ ! -f "$resolved" || ! -r "$resolved" ]]; then
+        printf 'Error: referenced image file does not exist or is unreadable: %s\n' "$rel_path" >&2
+        exit 1
+      fi
+      extracted_raw="$(extract_k8s_images "$resolved")"
+      append_extracted_refs "$extracted_raw"
+    elif [[ "$sub" == k8s:url:* ]]; then
+      remote_url="$(trim_str "${sub#k8s:url:}")"
+      if ! validate_https_url "$remote_url"; then
+        printf 'Error: invalid or disallowed remote URL (must be public https://): %s\n' "$remote_url" >&2
+        exit 1
+      fi
+      tmp_dl="$(mktemp)"
+      tmp_files+=("$tmp_dl")
+      curl_cmd="${CURL_BIN:-curl}"
+      if ! "$curl_cmd" -fsSL --proto '=https' --max-time 30 --max-filesize 2097152 -o "$tmp_dl" -- "$remote_url"; then
+        printf 'Error: failed to download remote Kubernetes manifest: %s\n' "$remote_url" >&2
+        exit 1
+      fi
+      extracted_raw="$(extract_k8s_images "$tmp_dl")"
+      append_extracted_refs "$extracted_raw"
+    elif [[ "$sub" == file:* ]]; then
       rel_path="$(trim_str "${sub#file:}")"
       if [[ -z "$rel_path" ]]; then
         printf 'Error: empty path in file: token.\n' >&2
@@ -140,16 +363,15 @@ for token in "${raw_tokens[@]}"; do
       fi
       lower_path="$(to_lower "$resolved")"
       if [[ "$lower_path" == *.yml || "$lower_path" == *.yaml ]]; then
-        extracted_raw="$(extract_compose_images "$resolved")"
+        if is_k8s_manifest "$resolved"; then
+          extracted_raw="$(extract_k8s_images "$resolved")"
+        else
+          extracted_raw="$(extract_compose_images "$resolved")"
+        fi
       else
         extracted_raw="$(extract_text_images "$resolved")"
       fi
-      mapfile -t extracted <<< "$extracted_raw"
-      for img in "${extracted[@]}"; do
-        img="$(trim_str "$img")"
-        [[ -z "$img" ]] && continue
-        candidate_refs+=("$img")
-      done
+      append_extracted_refs "$extracted_raw"
     elif [[ "$sub" == url:* ]]; then
       remote_url="$(trim_str "${sub#url:}")"
       if ! validate_https_url "$remote_url"; then
@@ -166,17 +388,14 @@ for token in "${raw_tokens[@]}"; do
       url_path="${remote_url%%\?*}"
       url_path="${url_path%%\#*}"
       lower_url_path="$(to_lower "$url_path")"
-      if [[ "$lower_url_path" == *.yml || "$lower_url_path" == *.yaml ]] || grep -qE '^services:[[:space:]]*(#.*)?$' "$tmp_dl"; then
+      if is_k8s_manifest "$tmp_dl"; then
+        extracted_raw="$(extract_k8s_images "$tmp_dl")"
+      elif [[ "$lower_url_path" == *.yml || "$lower_url_path" == *.yaml ]] || grep -qE '^services:[[:space:]]*(#.*)?$' "$tmp_dl"; then
         extracted_raw="$(extract_compose_images "$tmp_dl")"
       else
         extracted_raw="$(extract_text_images "$tmp_dl")"
       fi
-      mapfile -t extracted <<< "$extracted_raw"
-      for img in "${extracted[@]}"; do
-        img="$(trim_str "$img")"
-        [[ -z "$img" ]] && continue
-        candidate_refs+=("$img")
-      done
+      append_extracted_refs "$extracted_raw"
     else
       candidate_refs+=("$sub")
     fi

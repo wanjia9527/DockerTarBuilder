@@ -1,0 +1,167 @@
+name: "🤖 Issue Ops (DTB Pack / Sync)"
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+
+jobs:
+  handle_issue_ops:
+    if: >-
+      (
+        github.event_name == 'issues' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
+        (
+          startsWith(github.event.issue.title, '[DTB]') ||
+          contains(github.event.issue.labels.*.name, 'dtb-build')
+        )
+      ) || (
+        github.event_name == 'issue_comment' &&
+        !github.event.issue.pull_request &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(github.event.comment.body, '/dtb ')
+      )
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse and validate Issue Ops request
+        id: parse
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          META_DIR: ${{ runner.temp }}/dtb-issue-meta
+        run: |
+          mkdir -p "$META_DIR"
+          if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            ISSUE_BODY="" COMMENT_BODY="$COMMENT_BODY" META_DIR="$META_DIR" ./scripts/parse_issue_ops.sh
+          else
+            ISSUE_BODY="$ISSUE_BODY" COMMENT_BODY="" META_DIR="$META_DIR" ./scripts/parse_issue_ops.sh
+          fi
+
+      - name: Install required CLI tools
+        env:
+          ACTION: ${{ steps.parse.outputs.ACTION }}
+          COMPRESSION: ${{ steps.parse.outputs.COMPRESSION }}
+          EXPORT_ENGINE: ${{ steps.parse.outputs.EXPORT_ENGINE }}
+        run: |
+          pkgs=()
+          command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+          if [[ "$ACTION" == "sync" ]]; then
+            command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          else
+            if [[ "$COMPRESSION" == "gzip" ]]; then
+              command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+            elif [[ "$COMPRESSION" == "zstd" ]]; then
+              command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+            fi
+            if [[ "$EXPORT_ENGINE" == "skopeo" ]]; then
+              command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+            fi
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Package offline image archive(s)
+        id: package
+        if: steps.parse.outputs.ACTION == 'package'
+        env:
+          DOCKER_IMAGES: ${{ steps.parse.outputs.DOCKER_IMAGES }}
+          PLATFORMS: ${{ steps.parse.outputs.PLATFORM }}
+          COMPRESSION: ${{ steps.parse.outputs.COMPRESSION }}
+          EXPORT_ENGINE: ${{ steps.parse.outputs.EXPORT_ENGINE }}
+          ARCHIVE_FORMAT: ${{ steps.parse.outputs.ARCHIVE_FORMAT }}
+          MERGE_IMAGES: ${{ steps.parse.outputs.MERGE_IMAGES }}
+          OUTPUT_MODE: release
+          OUTPUT_DIR: ${{ runner.temp }}/dtb-dist
+          META_DIR: ${{ runner.temp }}/dtb-issue-meta
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: |
+          ./scripts/package_images.sh
+          ./scripts/render_report.sh
+
+      - name: Publish GitHub Release
+        if: steps.parse.outputs.ACTION == 'package'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.package.outputs.release_tag }}
+          name: ${{ steps.package.outputs.release_name }}
+          body_path: ${{ runner.temp }}/dtb-issue-meta/report.md
+          files: ${{ runner.temp }}/dtb-dist/*
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync images to registry
+        if: steps.parse.outputs.ACTION == 'sync'
+        env:
+          DOCKER_IMAGES: ${{ steps.parse.outputs.DOCKER_IMAGES }}
+          PLATFORM: ${{ steps.parse.outputs.PLATFORM }}
+          INPUT_TARGET_REGISTRY: ${{ steps.parse.outputs.TARGET_REGISTRY }}
+          INPUT_TARGET_NAMESPACE: ${{ steps.parse.outputs.TARGET_NAMESPACE }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN_VAL: ${{ github.token }}
+          SECRET_TARGET_REGISTRY: ${{ secrets.TARGET_REGISTRY }}
+          SECRET_TARGET_NAMESPACE: ${{ secrets.TARGET_NAMESPACE }}
+          SECRET_TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
+          SECRET_TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD }}
+          SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          META_DIR: ${{ runner.temp }}/dtb-issue-meta
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: |
+          if [[ "$INPUT_TARGET_REGISTRY" == "ghcr.io" ]]; then
+            export TARGET_REGISTRY="ghcr.io"
+            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$REPO_OWNER}"
+            export TARGET_USERNAME="$GH_ACTOR"
+            export TARGET_PASSWORD="$GH_TOKEN_VAL"
+          else
+            if [[ -z "$SECRET_TARGET_REGISTRY" || -z "$SECRET_TARGET_USERNAME" || -z "$SECRET_TARGET_PASSWORD" ]]; then
+              printf 'Error: custom registry requires TARGET_REGISTRY, TARGET_USERNAME, and TARGET_PASSWORD secrets.\n' >&2
+              exit 1
+            fi
+            export TARGET_REGISTRY="$SECRET_TARGET_REGISTRY"
+            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$SECRET_TARGET_NAMESPACE}"
+            export TARGET_USERNAME="$SECRET_TARGET_USERNAME"
+            export TARGET_PASSWORD="$SECRET_TARGET_PASSWORD"
+          fi
+          ./scripts/sync_registry.sh
+
+      - name: Comment result and close issue on success
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ACTION: ${{ steps.parse.outputs.ACTION }}
+          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
+          META_DIR: ${{ runner.temp }}/dtb-issue-meta
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          comment_file="${META_DIR}/comment.md"
+          {
+            printf '### DockerTarBuilder Issue Ops completed\n\n'
+            printf -- "- **Action**: \`%s\`\n" "$ACTION"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              printf -- "- **Release Tag**: \`%s\`\n" "$RELEASE_TAG"
+            fi
+            printf -- '- **Workflow Run**: %s\n\n' "$RUN_URL"
+            if [[ "$ACTION" == "package" && -f "${META_DIR}/report.md" ]]; then
+              cat "${META_DIR}/report.md"
+            elif [[ "$ACTION" == "sync" && -f "${META_DIR}/sync-summary.md" ]]; then
+              cat "${META_DIR}/sync-summary.md"
+            fi
+          } > "$comment_file"
+          gh issue comment "$ISSUE_NUMBER" --body-file "$comment_file"
+          gh issue close "$ISSUE_NUMBER" --comment "Completed via Issue Ops."

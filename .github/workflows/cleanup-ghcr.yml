@@ -1,0 +1,77 @@
+name: "🧼 Cleanup Old GHCR Package Versions"
+run-name: "GHCR Cleanup [${{ inputs.package_names || 'auto' }}]"
+
+on:
+  schedule:
+    - cron: '30 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      package_names:
+        description: 'GHCR container package names (comma-separated, or "all")'
+        required: true
+        type: string
+        default: 'all'
+      older_than_days:
+        description: 'Delete versions older than this many days'
+        required: true
+        type: string
+        default: '30'
+      keep_latest_n:
+        description: 'Always keep at least the newest N versions per package'
+        required: true
+        type: string
+        default: '5'
+      untagged_only:
+        description: 'Only delete untagged container package versions'
+        required: true
+        type: boolean
+        default: true
+      dry_run:
+        description: 'Preview deletions without actually removing package versions'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  cleanup_ghcr:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_GHCR_CLEANUP_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Clean up old GHCR package versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PACKAGE_NAMES: ${{ inputs.package_names }}
+          INPUT_OLDER_THAN_DAYS: ${{ inputs.older_than_days }}
+          INPUT_KEEP_LATEST_N: ${{ inputs.keep_latest_n }}
+          INPUT_UNTAGGED_ONLY: ${{ inputs.untagged_only }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_PACKAGE_NAMES: ${{ vars.GHCR_CLEANUP_PACKAGES }}
+          VAR_OLDER_THAN_DAYS: ${{ vars.GHCR_CLEANUP_OLDER_THAN_DAYS }}
+          VAR_KEEP_LATEST_N: ${{ vars.GHCR_CLEANUP_KEEP_LATEST_N }}
+          VAR_UNTAGGED_ONLY: ${{ vars.GHCR_CLEANUP_UNTAGGED_ONLY }}
+          META_DIR: build-meta
+        run: |
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            export PACKAGE_NAMES="${VAR_PACKAGE_NAMES:-all}"
+            export OLDER_THAN_DAYS="${VAR_OLDER_THAN_DAYS:-30}"
+            export KEEP_LATEST_N="${VAR_KEEP_LATEST_N:-5}"
+            export UNTAGGED_ONLY="${VAR_UNTAGGED_ONLY:-true}"
+            export DRY_RUN="false"
+          else
+            export PACKAGE_NAMES="${INPUT_PACKAGE_NAMES:-all}"
+            export OLDER_THAN_DAYS="${INPUT_OLDER_THAN_DAYS:-30}"
+            export KEEP_LATEST_N="${INPUT_KEEP_LATEST_N:-5}"
+            export UNTAGGED_ONLY="${INPUT_UNTAGGED_ONLY:-true}"
+            export DRY_RUN="${INPUT_DRY_RUN:-true}"
+          fi
+          ./scripts/cleanup_ghcr.sh

@@ -1,0 +1,96 @@
+name: "DockerTarBuilder Build / Sync Request"
+description: "Request packaging offline Docker/OCI image tar archives or mirroring images to a registry via Issue Ops."
+title: "[DTB] "
+labels: ["dtb-build"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit an Issue Ops request for **DockerTarBuilder**.
+        Authorized maintainers (`OWNER`, `MEMBER`, `COLLABORATOR`) trigger automated execution when this issue is opened or labeled `dtb-build`.
+
+        You can also comment `/dtb pack ...` or `/dtb sync ...` on an existing issue.
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: Action
+      description: Choose whether to package offline tar archives or sync images to a registry.
+      options:
+        - package
+        - sync
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: images
+    attributes:
+      label: Images
+      description: |
+        One image per line (or comma/space separated). Supports `src=>dst` retagging, `file:examples/images.txt`, `file:examples/docker-compose.yml`, and `url:https://...`.
+      placeholder: |
+        alpine:latest
+        nginx:alpine=>my-nginx:alpine
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Target platform(s), e.g. `linux/amd64`, `linux/amd64,linux/arm64`, or `all` (sync mode only).
+      placeholder: linux/amd64
+      value: linux/amd64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compression
+    attributes:
+      label: Compression
+      description: Archive compression format (package mode).
+      options:
+        - gzip
+        - zstd
+        - none
+      default: 0
+    validations:
+      required: false
+
+  - type: dropdown
+    id: export_mode
+    attributes:
+      label: Export Mode
+      description: Export engine and archive format (package mode).
+      options:
+        - docker
+        - skopeo-docker-archive
+        - skopeo-oci-archive
+      default: 0
+    validations:
+      required: false
+
+  - type: dropdown
+    id: merge_images
+    attributes:
+      label: Merge Images
+      description: Combine multiple images into a single archive (package mode).
+      options:
+        - "false"
+        - "true"
+      default: 0
+    validations:
+      required: false
+
+  - type: dropdown
+    id: target_registry
+    attributes:
+      label: Target Registry
+      description: Destination registry (sync mode). `ghcr.io` uses `GITHUB_TOKEN`; `custom` uses `TARGET_*` secrets.
+      options:
+        - ghcr.io
+        - custom
+      default: 0
+    validations:
+      required: false

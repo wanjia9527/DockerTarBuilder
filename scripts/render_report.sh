@@ -58,6 +58,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 dry_run=false
 skip_verify=false
+runtime="auto"
+namespace="k8s.io"
 declare -a targets=()
 
 usage() {
@@ -65,29 +67,108 @@ usage() {
 Usage: load-images.sh [OPTIONS] [FILES...]
 
 Options:
-  --dry-run       Show commands without executing docker load
-  --skip-verify   Skip SHA256SUMS.txt verification
-  -h, --help      Show this help message
+  --runtime <mode>   Target runtime: auto, docker, podman, nerdctl, ctr, k3s (default: auto)
+  --namespace <ns>   Target namespace for ctr/nerdctl/k3s (default: k8s.io)
+  --dry-run          Show commands without executing image load
+  --skip-verify      Skip SHA256SUMS.txt verification
+  -h, --help         Show this help message
 USAGE
 }
 
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) dry_run=true ;;
-    --skip-verify) skip_verify=true ;;
+while (( $# > 0 )); do
+  case "$1" in
+    --dry-run)
+      dry_run=true
+      shift
+      ;;
+    --skip-verify)
+      skip_verify=true
+      shift
+      ;;
+    --runtime)
+      if (( $# < 2 )); then
+        printf 'Error: --runtime requires an argument.\n' >&2
+        exit 1
+      fi
+      runtime="$2"
+      shift 2
+      ;;
+    --runtime=*)
+      runtime="${1#--runtime=}"
+      shift
+      ;;
+    --namespace)
+      if (( $# < 2 )); then
+        printf 'Error: --namespace requires an argument.\n' >&2
+        exit 1
+      fi
+      namespace="$2"
+      shift 2
+      ;;
+    --namespace=*)
+      namespace="${1#--namespace=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
       ;;
-    --) shift; break ;;
+    --)
+      shift
+      while (( $# > 0 )); do
+        targets+=("$1")
+        shift
+      done
+      break
+      ;;
     -*)
-      printf 'Unknown option: %s\n' "$arg" >&2
+      printf 'Unknown option: %s\n' "$1" >&2
       usage >&2
       exit 1
       ;;
-    *) targets+=("$arg") ;;
+    *)
+      targets+=("$1")
+      shift
+      ;;
   esac
 done
+
+detect_runtime() {
+  local cand
+  for cand in docker podman nerdctl k3s ctr; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  if [[ "$dry_run" == "true" ]]; then
+    printf 'docker'
+    return 0
+  fi
+  return 1
+}
+
+runtime="$(printf '%s' "$runtime" | tr '[:upper:]' '[:lower:]')"
+case "$runtime" in
+  auto)
+    if ! resolved_runtime="$(detect_runtime)"; then
+      printf 'Error: no supported container runtime found on PATH (docker, podman, nerdctl, k3s, ctr).\n' >&2
+      exit 1
+    fi
+    ;;
+  docker|podman|nerdctl|ctr|k3s)
+    resolved_runtime="$runtime"
+    ;;
+  *)
+    printf 'Error: unsupported --runtime value: %s (expected auto, docker, podman, nerdctl, ctr, or k3s)\n' "$runtime" >&2
+    exit 1
+    ;;
+esac
+
+if [[ -z "$namespace" ]]; then
+  printf 'Error: --namespace must not be empty.\n' >&2
+  exit 1
+fi
 
 if (( ${#targets[@]} == 0 )); then
   mapfile -t targets < <(find "$SCRIPT_DIR" -maxdepth 1 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tar.zst' -o -name '*.part*' \) | sort)
@@ -111,34 +192,89 @@ loaded=0
 failed=0
 declare -A handled_bases=()
 
+runtime_load_cmd_str() {
+  case "$resolved_runtime" in
+    docker) printf 'docker load' ;;
+    podman) printf 'podman load' ;;
+    nerdctl) printf 'nerdctl -n %s load' "$namespace" ;;
+    ctr) printf 'ctr -n %s images import -' "$namespace" ;;
+    k3s) printf 'k3s ctr -n %s images import -' "$namespace" ;;
+  esac
+}
+
+run_runtime_load_stdin() {
+  case "$resolved_runtime" in
+    docker) docker load ;;
+    podman) podman load ;;
+    nerdctl) nerdctl -n "$namespace" load ;;
+    ctr) ctr -n "$namespace" images import - ;;
+    k3s) k3s ctr -n "$namespace" images import - ;;
+  esac
+}
+
 load_split() {
   local base_path="$1"
   local parts=("${base_path}.part"*)
+  local load_str
+  load_str="$(runtime_load_cmd_str)"
+
   if [[ "$base_path" == *.tar.zst ]]; then
     if [[ "$dry_run" == "true" ]]; then
-      printf '[DRY RUN] cat %s | zstd -dc | docker load\n' "${parts[*]}"
+      printf '[DRY RUN] cat %s | zstd -dc | %s\n' "${parts[*]}" "$load_str"
       return 0
     fi
-    cat "${parts[@]}" | zstd -dc | docker load
+    cat "${parts[@]}" | zstd -dc | run_runtime_load_stdin
+  elif [[ "$base_path" == *.tar.gz && "$resolved_runtime" != "docker" ]]; then
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[DRY RUN] cat %s | gzip -dc | %s\n' "${parts[*]}" "$load_str"
+      return 0
+    fi
+    cat "${parts[@]}" | gzip -dc | run_runtime_load_stdin
   else
     if [[ "$dry_run" == "true" ]]; then
-      printf '[DRY RUN] cat %s | docker load\n' "${parts[*]}"
+      printf '[DRY RUN] cat %s | %s\n' "${parts[*]}" "$load_str"
       return 0
     fi
-    cat "${parts[@]}" | docker load
+    cat "${parts[@]}" | run_runtime_load_stdin
   fi
 }
 
 load_single() {
   local file_path="$1"
-  if [[ "$dry_run" == "true" ]]; then
-    printf '[DRY RUN] docker load -i %s\n' "$file_path"
-    return 0
+  local load_str
+  load_str="$(runtime_load_cmd_str)"
+
+  if [[ "$resolved_runtime" == "docker" ]]; then
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[DRY RUN] docker load -i %s\n' "$file_path"
+      return 0
+    fi
+    if [[ "$file_path" == *.tar.zst ]]; then
+      docker load -i "$file_path" || zstd -dc "$file_path" | docker load
+    else
+      docker load -i "$file_path"
+    fi
+    return $?
   fi
+
   if [[ "$file_path" == *.tar.zst ]]; then
-    docker load -i "$file_path" || zstd -dc "$file_path" | docker load
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[DRY RUN] zstd -dc %s | %s\n' "$file_path" "$load_str"
+      return 0
+    fi
+    zstd -dc "$file_path" | run_runtime_load_stdin
+  elif [[ "$file_path" == *.tar.gz ]]; then
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[DRY RUN] gzip -dc %s | %s\n' "$file_path" "$load_str"
+      return 0
+    fi
+    gzip -dc "$file_path" | run_runtime_load_stdin
   else
-    docker load -i "$file_path"
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[DRY RUN] cat %s | %s\n' "$file_path" "$load_str"
+      return 0
+    fi
+    cat "$file_path" | run_runtime_load_stdin
   fi
 }
 
@@ -149,7 +285,7 @@ for item in "${targets[@]}"; do
       continue
     fi
     handled_bases["$base"]=1
-    printf '=== Loading split archive: %s.part* ===\n' "$(basename "$base")"
+    printf '=== Loading split archive: %s.part* (runtime: %s) ===\n' "$(basename "$base")" "$resolved_runtime"
     if load_split "$base"; then
       loaded=$(( loaded + 1 ))
     else
@@ -157,7 +293,7 @@ for item in "${targets[@]}"; do
       printf 'Failed to load split archive: %s\n' "$base" >&2
     fi
   else
-    printf '=== Loading archive: %s ===\n' "$(basename "$item")"
+    printf '=== Loading archive: %s (runtime: %s) ===\n' "$(basename "$item")" "$resolved_runtime"
     if load_single "$item"; then
       loaded=$(( loaded + 1 ))
     else

@@ -1,0 +1,50 @@
+name: "📚 Publish GitHub Pages Catalog"
+
+on:
+  workflow_dispatch:
+  release:
+    types:
+      - published
+      - edited
+
+permissions:
+  contents: read
+  packages: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build_and_deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.PAGES_CATALOG_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Generate catalog JSON and HTML
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          WATCHLIST_FILE: watchlist.yml
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
+          CATALOG_OUT_DIR: ./public
+        run: ./scripts/generate_catalog.sh
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,5 +1,5 @@
 name: "🚀 Sync Docker Images to Registry (GHCR / Custom)"
-run-name: "Sync [${{ inputs.target_registry }} / ${{ inputs.platform }}]"
+run-name: "Sync [${{ inputs.target_registry || github.event.client_payload.target_registry || 'ghcr.io' }} / ${{ inputs.platform || github.event.client_payload.platform || 'all' }}]"
 
 on:
   workflow_dispatch:
@@ -40,6 +40,34 @@ on:
         required: false
         type: boolean
         default: false
+  repository_dispatch:
+    types: [sync-to-registry]
+  workflow_call:
+    inputs:
+      docker_images:
+        description: 'Docker image(s), comma/newline/中文逗号 separated, or file:examples/images.txt'
+        required: true
+        type: string
+      target_registry:
+        description: 'Destination registry (ghcr.io or custom)'
+        required: false
+        type: string
+        default: 'ghcr.io'
+      target_namespace:
+        description: 'Destination namespace/owner'
+        required: false
+        type: string
+        default: ''
+      platform:
+        description: 'Platform to mirror (all copies full multi-arch manifest list)'
+        required: false
+        type: string
+        default: 'all'
+      preserve_path:
+        description: 'Keep nested repository path (true) or flatten "/" to "-" (false)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,11 +89,16 @@ jobs:
 
       - name: Mirror images with skopeo
         env:
-          DOCKER_IMAGES: ${{ inputs.docker_images }}
+          INPUT_DOCKER_IMAGES: ${{ inputs.docker_images }}
+          PAYLOAD_DOCKER_IMAGES: ${{ github.event.client_payload.docker_images }}
           INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
+          PAYLOAD_TARGET_REGISTRY: ${{ github.event.client_payload.target_registry }}
           INPUT_TARGET_NAMESPACE: ${{ inputs.target_namespace }}
-          PLATFORM: ${{ inputs.platform }}
-          PRESERVE_PATH: ${{ inputs.preserve_path }}
+          PAYLOAD_TARGET_NAMESPACE: ${{ github.event.client_payload.target_namespace }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          PAYLOAD_PLATFORM: ${{ github.event.client_payload.platform }}
+          INPUT_PRESERVE_PATH: ${{ inputs.preserve_path }}
+          PAYLOAD_PRESERVE_PATH: ${{ github.event.client_payload.preserve_path }}
           WORKSPACE_ROOT: ${{ github.workspace }}
           REPO_OWNER: ${{ github.repository_owner }}
           GH_ACTOR: ${{ github.actor }}
@@ -78,9 +111,15 @@ jobs:
           SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
-          if [[ "$INPUT_TARGET_REGISTRY" == "ghcr.io" ]]; then
+          export DOCKER_IMAGES="${INPUT_DOCKER_IMAGES:-${PAYLOAD_DOCKER_IMAGES:-}}"
+          effective_registry="${INPUT_TARGET_REGISTRY:-${PAYLOAD_TARGET_REGISTRY:-ghcr.io}}"
+          effective_namespace="${INPUT_TARGET_NAMESPACE:-${PAYLOAD_TARGET_NAMESPACE:-}}"
+          export PLATFORM="${INPUT_PLATFORM:-${PAYLOAD_PLATFORM:-all}}"
+          export PRESERVE_PATH="${INPUT_PRESERVE_PATH:-${PAYLOAD_PRESERVE_PATH:-false}}"
+
+          if [[ "$effective_registry" == "ghcr.io" ]]; then
             export TARGET_REGISTRY="ghcr.io"
-            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$REPO_OWNER}"
+            export TARGET_NAMESPACE="${effective_namespace:-$REPO_OWNER}"
             export TARGET_USERNAME="$GH_ACTOR"
             export TARGET_PASSWORD="$GH_TOKEN_VAL"
           else
@@ -89,7 +128,7 @@ jobs:
               exit 1
             fi
             export TARGET_REGISTRY="$SECRET_TARGET_REGISTRY"
-            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$SECRET_TARGET_NAMESPACE}"
+            export TARGET_NAMESPACE="${effective_namespace:-$SECRET_TARGET_NAMESPACE}"
             export TARGET_USERNAME="$SECRET_TARGET_USERNAME"
             export TARGET_PASSWORD="$SECRET_TARGET_PASSWORD"
           fi

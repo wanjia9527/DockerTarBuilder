@@ -1,5 +1,5 @@
 name: "🔍 Inspect Docker Image (Platforms / Size / Tags / CVE)"
-run-name: "Inspect [tags=${{ inputs.list_tags }}, cve=${{ inputs.scan_vulnerabilities }}]"
+run-name: "Inspect [tags=${{ inputs.list_tags }}, cve=${{ inputs.scan_vulnerabilities }}, dive=${{ inputs.analyze_layers }}]"
 
 on:
   workflow_dispatch:
@@ -29,6 +29,16 @@ on:
           - 'linux/arm64'
           - 'linux/arm/v7'
           - 'linux/386'
+      analyze_layers:
+        description: 'Analyze image layer efficiency with Dive'
+        required: false
+        type: boolean
+        default: false
+      fail_on_critical_cve:
+        description: 'Fail the job (exit 2) if any CRITICAL CVE is found'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,7 +50,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install skopeo and jq
+      - name: Install skopeo, jq, and optional dive
+        env:
+          ANALYZE_LAYERS: ${{ inputs.analyze_layers }}
         run: |
           pkgs=()
           command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
@@ -49,6 +61,12 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
+          if [[ "$ANALYZE_LAYERS" == "true" ]] && ! command -v dive >/dev/null 2>&1; then
+            DIVE_VERSION="0.12.0"
+            curl -fsSL "https://github.com/wagoodman/dive/releases/download/v${DIVE_VERSION}/dive_${DIVE_VERSION}_linux_amd64.deb" -o /tmp/dive.deb
+            sudo apt-get install -y /tmp/dive.deb
+            rm -f /tmp/dive.deb
+          fi
 
       - name: Inspect image(s)
         env:
@@ -56,6 +74,8 @@ jobs:
           LIST_TAGS: ${{ inputs.list_tags }}
           SCAN_VULNERABILITIES: ${{ inputs.scan_vulnerabilities }}
           SCAN_PLATFORM: ${{ inputs.scan_platform }}
+          ANALYZE_LAYERS: ${{ inputs.analyze_layers }}
+          FAIL_ON_CRITICAL_CVE: ${{ inputs.fail_on_critical_cve }}
           SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
           SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}

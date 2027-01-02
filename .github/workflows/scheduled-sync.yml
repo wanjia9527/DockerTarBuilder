@@ -29,9 +29,23 @@ on:
         required: false
         type: boolean
         default: false
+      export_release:
+        description: 'Export newly updated watchlist images as offline tar archives in a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+      release_platform:
+        description: 'Platform(s) used when exporting updated watchlist images to a Release'
+        required: false
+        type: choice
+        default: 'linux/amd64'
+        options:
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/amd64,linux/arm64'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -53,13 +67,16 @@ jobs:
           fi
 
       - name: Run watchlist sync
+        id: sync
         env:
           INPUT_WATCHLIST_PATH: ${{ inputs.watchlist_path }}
           INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
           INPUT_FORCE_SYNC: ${{ inputs.force_sync }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_EXPORT_RELEASE: ${{ inputs.export_release }}
           VAR_WATCHLIST_PATH: ${{ vars.WATCHLIST_PATH }}
           VAR_WATCHLIST_TARGET_REGISTRY: ${{ vars.WATCHLIST_TARGET_REGISTRY }}
+          VAR_WATCHLIST_EXPORT_RELEASE: ${{ vars.WATCHLIST_EXPORT_RELEASE }}
           REPO_OWNER: ${{ github.repository_owner }}
           GH_ACTOR: ${{ github.actor }}
           GH_TOKEN_VAL: ${{ github.token }}
@@ -74,6 +91,8 @@ jobs:
           export WATCHLIST_FILE="${INPUT_WATCHLIST_PATH:-${VAR_WATCHLIST_PATH:-watchlist.yml}}"
           export FORCE_SYNC="${INPUT_FORCE_SYNC:-false}"
           export DRY_RUN="${INPUT_DRY_RUN:-false}"
+          export EXPORT_RELEASE="${INPUT_EXPORT_RELEASE:-${VAR_WATCHLIST_EXPORT_RELEASE:-false}}"
+          export META_DIR="build-meta"
           target_choice="${INPUT_TARGET_REGISTRY:-${VAR_WATCHLIST_TARGET_REGISTRY:-ghcr.io}}"
           if [[ "$target_choice" == "ghcr.io" ]]; then
             export TARGET_REGISTRY="ghcr.io"
@@ -90,4 +109,109 @@ jobs:
             export TARGET_USERNAME="$SECRET_TARGET_USERNAME"
             export TARGET_PASSWORD="$SECRET_TARGET_PASSWORD"
           fi
-          ./scripts/run_watchlist.sh
+          sync_rc=0
+          ./scripts/run_watchlist.sh || sync_rc=$?
+          if [[ -s "build-meta/updated-images.txt" ]]; then
+            printf 'has_updates=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'has_updates=false\n' >> "$GITHUB_OUTPUT"
+          fi
+          if (( sync_rc != 0 )); then
+            printf 'notify_status=failed\n' >> "$GITHUB_OUTPUT"
+            exit "$sync_rc"
+          elif [[ -s "build-meta/updated-images.txt" ]]; then
+            printf 'notify_status=updated\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'notify_status=success\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check export release condition
+        id: export_check
+        if: ${{ success() }}
+        env:
+          INPUT_EXPORT_RELEASE: ${{ inputs.export_release }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_WATCHLIST_EXPORT_RELEASE: ${{ vars.WATCHLIST_EXPORT_RELEASE }}
+        run: |
+          do_export="${INPUT_EXPORT_RELEASE:-${VAR_WATCHLIST_EXPORT_RELEASE:-false}}"
+          dry="${INPUT_DRY_RUN:-false}"
+          if [[ "$do_export" == "true" && "$dry" != "true" && -s "build-meta/updated-images.txt" ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner disk space before release export
+        if: ${{ steps.export_check.outputs.enabled == 'true' && vars.SKIP_FREE_DISK_SPACE != 'true' }}
+        run: ./scripts/free_disk_space.sh
+
+      - name: Install pigz for release export
+        if: ${{ steps.export_check.outputs.enabled == 'true' }}
+        run: |
+          if ! command -v pigz >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pigz
+          fi
+
+      - name: Package updated watchlist images
+        id: pkg
+        if: ${{ steps.export_check.outputs.enabled == 'true' }}
+        env:
+          INPUT_RELEASE_PLATFORM: ${{ inputs.release_platform }}
+          VAR_RELEASE_PLATFORM: ${{ vars.WATCHLIST_RELEASE_PLATFORM }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: |
+          export DOCKER_IMAGES="file:build-meta/updated-images.txt"
+          export PLATFORMS="${INPUT_RELEASE_PLATFORM:-${VAR_RELEASE_PLATFORM:-linux/amd64}}"
+          export COMPRESSION="gzip"
+          export OUTPUT_MODE="release"
+          export OUTPUT_DIR="dist"
+          export META_DIR="build-meta"
+          ./scripts/package_images.sh
+
+      - name: Render release report for updated watchlist images
+        if: ${{ steps.export_check.outputs.enabled == 'true' }}
+        env:
+          META_DIR: build-meta
+          OUTPUT_DIR: dist
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
+        run: ./scripts/render_report.sh
+
+      - name: Publish offline tars to GitHub Release
+        if: ${{ steps.export_check.outputs.enabled == 'true' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.pkg.outputs.release_tag }}
+          name: ${{ steps.pkg.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Send webhook notification
+        if: ${{ always() }}
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          NOTIFY_PROVIDER: ${{ vars.NOTIFY_PROVIDER || 'auto' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          HAS_UPDATES: ${{ steps.sync.outputs.has_updates }}
+          SYNC_STATUS: ${{ steps.sync.outputs.notify_status }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          if [[ -z "$NOTIFY_WEBHOOK_URL" ]]; then
+            printf 'NOTIFY_WEBHOOK_URL is not configured; skipping webhook notification.\n'
+            exit 0
+          fi
+          if [[ "$JOB_STATUS" == "failure" || "$SYNC_STATUS" == "failed" ]]; then
+            export NOTIFY_STATUS="failed"
+            export NOTIFY_TITLE="Watchlist Sync Failed (${REPO_NAME})"
+          elif [[ "$HAS_UPDATES" == "true" ]]; then
+            export NOTIFY_STATUS="updated"
+            export NOTIFY_TITLE="Watchlist Sync Updated (${REPO_NAME})"
+          else
+            printf 'No updates or failures; skipping webhook notification.\n'
+            exit 0
+          fi
+          export NOTIFY_SUMMARY_FILE="build-meta/watchlist-summary.md"
+          ./scripts/notify_webhook.sh

@@ -1,5 +1,5 @@
 name: "🐳 Build Docker Image Tar (Release / Artifact)"
-run-name: "Build [${{ inputs.platform }} -> ${{ inputs.output_mode }} / ${{ inputs.export_mode }}]"
+run-name: "Build [${{ inputs.platform || github.event.client_payload.platform || 'linux/amd64' }} -> ${{ inputs.output_mode || github.event.client_payload.output_mode || 'release' }} / ${{ inputs.export_mode || github.event.client_payload.export_mode || 'docker' }}]"
 
 on:
   workflow_dispatch:
@@ -69,14 +69,81 @@ on:
         required: false
         type: string
         default: ''
-      artifact_retention_days:
-        description: 'Artifact retention days (1-90, used only when output_mode=artifact)'
+      security_mode:
+        description: 'Supply chain security mode (SPDX SBOM, OIDC attestation, CVE gate)'
+        required: false
+        type: choice
+        default: 'none'
+        options:
+          - 'none'
+          - 'sbom'
+          - 'sbom+attest'
+          - 'cve-gate'
+          - 'cve-gate+sbom+attest'
+  repository_dispatch:
+    types:
+      - build-docker-tar
+  workflow_call:
+    inputs:
+      docker_images:
+        description: 'Images (comma/newline/中文逗号, src=>dst retag, file:..., or url:https://...)'
+        required: true
+        type: string
+      platform:
+        description: 'Target platform (choose "custom" to use custom_platform)'
         required: false
         type: string
-        default: '7'
+        default: 'linux/amd64'
+      custom_platform:
+        description: 'Custom platform(s) when platform=custom'
+        required: false
+        type: string
+        default: ''
+      output_mode:
+        description: 'Delivery target: release or artifact'
+        required: false
+        type: string
+        default: 'release'
+      compression:
+        description: 'Compression algorithm: gzip, zstd, or none'
+        required: false
+        type: string
+        default: 'gzip'
+      export_mode:
+        description: 'Export engine: docker, skopeo-docker-archive, or skopeo-oci-archive'
+        required: false
+        type: string
+        default: 'docker'
+      merge_images:
+        description: 'Save multiple images into a single archive'
+        required: false
+        type: boolean
+        default: false
+      split_size_mb:
+        description: 'Split archives larger than N MiB in release mode (0 disables)'
+        required: false
+        type: string
+        default: '1900'
+      release_tag:
+        description: 'Optional custom release tag'
+        required: false
+        type: string
+        default: ''
+      security_mode:
+        description: 'Security mode: none, sbom, sbom+attest, cve-gate, cve-gate+sbom+attest'
+        required: false
+        type: string
+        default: 'none'
+      artifact_retention_days:
+        description: 'Artifact retention days (1-90)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build_and_package:
@@ -85,14 +152,118 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Resolve effective inputs
+        id: cfg
+        env:
+          IN_DOCKER_IMAGES: ${{ inputs.docker_images }}
+          PAYLOAD_DOCKER_IMAGES: ${{ github.event.client_payload.docker_images }}
+          IN_PLATFORM: ${{ inputs.platform }}
+          PAYLOAD_PLATFORM: ${{ github.event.client_payload.platform }}
+          IN_CUSTOM_PLATFORM: ${{ inputs.custom_platform }}
+          PAYLOAD_CUSTOM_PLATFORM: ${{ github.event.client_payload.custom_platform }}
+          IN_OUTPUT_MODE: ${{ inputs.output_mode }}
+          PAYLOAD_OUTPUT_MODE: ${{ github.event.client_payload.output_mode }}
+          IN_COMPRESSION: ${{ inputs.compression }}
+          PAYLOAD_COMPRESSION: ${{ github.event.client_payload.compression }}
+          IN_EXPORT_MODE: ${{ inputs.export_mode }}
+          PAYLOAD_EXPORT_MODE: ${{ github.event.client_payload.export_mode }}
+          IN_MERGE_IMAGES: ${{ inputs.merge_images }}
+          PAYLOAD_MERGE_IMAGES: ${{ github.event.client_payload.merge_images }}
+          IN_SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
+          PAYLOAD_SPLIT_SIZE_MB: ${{ github.event.client_payload.split_size_mb }}
+          IN_RELEASE_TAG: ${{ inputs.release_tag }}
+          PAYLOAD_RELEASE_TAG: ${{ github.event.client_payload.release_tag }}
+          IN_SECURITY_MODE: ${{ inputs.security_mode }}
+          PAYLOAD_SECURITY_MODE: ${{ github.event.client_payload.security_mode }}
+          IN_RETENTION_DAYS: ${{ inputs.artifact_retention_days }}
+          PAYLOAD_RETENTION_DAYS: ${{ github.event.client_payload.artifact_retention_days }}
+          VAR_RETENTION_DAYS: ${{ vars.ARTIFACT_RETENTION_DAYS }}
+          VAR_ENABLE_SBOM: ${{ vars.ENABLE_SBOM }}
+          VAR_ENABLE_ATTESTATION: ${{ vars.ENABLE_ATTESTATION }}
+          VAR_FAIL_ON_CRITICAL_CVE: ${{ vars.FAIL_ON_CRITICAL_CVE }}
+        run: |
+          DOCKER_IMAGES="${IN_DOCKER_IMAGES:-${PAYLOAD_DOCKER_IMAGES:-alpine:latest}}"
+          PLATFORM="${IN_PLATFORM:-${PAYLOAD_PLATFORM:-linux/amd64}}"
+          CUSTOM_PLATFORM="${IN_CUSTOM_PLATFORM:-${PAYLOAD_CUSTOM_PLATFORM:-}}"
+          OUTPUT_MODE="${IN_OUTPUT_MODE:-${PAYLOAD_OUTPUT_MODE:-release}}"
+          COMPRESSION="${IN_COMPRESSION:-${PAYLOAD_COMPRESSION:-gzip}}"
+          EXPORT_MODE="${IN_EXPORT_MODE:-${PAYLOAD_EXPORT_MODE:-docker}}"
+          MERGE_IMAGES="${IN_MERGE_IMAGES:-${PAYLOAD_MERGE_IMAGES:-false}}"
+          SPLIT_SIZE_MB="${IN_SPLIT_SIZE_MB:-${PAYLOAD_SPLIT_SIZE_MB:-1900}}"
+          RELEASE_TAG="${IN_RELEASE_TAG:-${PAYLOAD_RELEASE_TAG:-}}"
+          SECURITY_MODE="${IN_SECURITY_MODE:-${PAYLOAD_SECURITY_MODE:-none}}"
+          RETENTION_DAYS="${IN_RETENTION_DAYS:-${PAYLOAD_RETENTION_DAYS:-${VAR_RETENTION_DAYS:-7}}}"
+
+          ENABLE_SBOM="false"
+          ENABLE_ATTEST="false"
+          ENABLE_CVE_GATE="false"
+          case "$SECURITY_MODE" in
+            sbom)
+              ENABLE_SBOM="true"
+              ;;
+            sbom+attest)
+              ENABLE_SBOM="true"
+              ENABLE_ATTEST="true"
+              ;;
+            cve-gate)
+              ENABLE_CVE_GATE="true"
+              ;;
+            cve-gate+sbom+attest)
+              ENABLE_CVE_GATE="true"
+              ENABLE_SBOM="true"
+              ENABLE_ATTEST="true"
+              ;;
+            none|"")
+              ;;
+            *)
+              printf 'Error: unsupported security_mode: %s\n' "$SECURITY_MODE" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ "$VAR_ENABLE_SBOM" == "true" ]]; then
+            ENABLE_SBOM="true"
+          fi
+          if [[ "$VAR_ENABLE_ATTESTATION" == "true" ]]; then
+            ENABLE_ATTEST="true"
+          fi
+          if [[ "$VAR_FAIL_ON_CRITICAL_CVE" == "true" ]]; then
+            ENABLE_CVE_GATE="true"
+          fi
+
+          CAN_ATTEST="false"
+          if [[ "$ENABLE_ATTEST" == "true" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL-}" ]]; then
+            CAN_ATTEST="true"
+          fi
+
+          {
+            printf 'docker_images<<EOF_DTB_IMAGES\n%s\nEOF_DTB_IMAGES\n' "$DOCKER_IMAGES"
+            printf 'platform=%s\n' "$PLATFORM"
+            printf 'custom_platform=%s\n' "$CUSTOM_PLATFORM"
+            printf 'output_mode=%s\n' "$OUTPUT_MODE"
+            printf 'compression=%s\n' "$COMPRESSION"
+            printf 'export_mode=%s\n' "$EXPORT_MODE"
+            printf 'merge_images=%s\n' "$MERGE_IMAGES"
+            printf 'split_size_mb=%s\n' "$SPLIT_SIZE_MB"
+            printf 'release_tag=%s\n' "$RELEASE_TAG"
+            printf 'security_mode=%s\n' "$SECURITY_MODE"
+            printf 'artifact_retention_days=%s\n' "$RETENTION_DAYS"
+            printf 'enable_sbom=%s\n' "$ENABLE_SBOM"
+            printf 'enable_attest=%s\n' "$ENABLE_ATTEST"
+            printf 'can_attest=%s\n' "$CAN_ATTEST"
+            printf 'enable_cve_gate=%s\n' "$ENABLE_CVE_GATE"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Free runner disk space
         if: ${{ vars.SKIP_FREE_DISK_SPACE != 'true' }}
         run: ./scripts/free_disk_space.sh
 
-      - name: Install compression and export tools
+      - name: Install compression, export, and security tools
         env:
-          COMPRESSION: ${{ inputs.compression }}
-          EXPORT_MODE: ${{ inputs.export_mode }}
+          COMPRESSION: ${{ steps.cfg.outputs.compression }}
+          EXPORT_MODE: ${{ steps.cfg.outputs.export_mode }}
+          ENABLE_SBOM: ${{ steps.cfg.outputs.enable_sbom }}
+          ENABLE_CVE_GATE: ${{ steps.cfg.outputs.enable_cve_gate }}
         run: |
           pkgs=()
           if [[ "$COMPRESSION" == "gzip" ]]; then
@@ -106,6 +277,12 @@ jobs:
           if (( ${#pkgs[@]} > 0 )); then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          if [[ "$ENABLE_CVE_GATE" == "true" ]] && ! command -v trivy >/dev/null 2>&1; then
+            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          fi
+          if [[ "$ENABLE_SBOM" == "true" ]] && ! command -v syft >/dev/null 2>&1 && ! command -v trivy >/dev/null 2>&1; then
+            curl -sfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
           fi
 
       - name: Check optional registry credentials
@@ -128,18 +305,38 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Run CVE security gate
+        if: ${{ steps.cfg.outputs.enable_cve_gate == 'true' }}
+        env:
+          DOCKER_IMAGES: ${{ steps.cfg.outputs.docker_images }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          PLATFORM: ${{ steps.cfg.outputs.platform }}
+          CUSTOM_PLATFORM: ${{ steps.cfg.outputs.custom_platform }}
+          MAX_CRITICAL: '0'
+          MAX_HIGH: '-1'
+          IGNORE_UNFIXED: 'false'
+          META_DIR: build-meta
+        run: |
+          if [[ "$PLATFORM" == "custom" ]]; then
+            target_plat="${CUSTOM_PLATFORM%%,*}"
+          else
+            target_plat="${PLATFORM%%,*}"
+          fi
+          export SCAN_PLATFORM="$target_plat"
+          ./scripts/cve_gate.sh
+
       - name: Pull and package Docker images
         id: pkg
         env:
-          DOCKER_IMAGES: ${{ inputs.docker_images }}
-          PLATFORM: ${{ inputs.platform }}
-          CUSTOM_PLATFORM: ${{ inputs.custom_platform }}
-          OUTPUT_MODE: ${{ inputs.output_mode }}
-          COMPRESSION: ${{ inputs.compression }}
-          EXPORT_MODE: ${{ inputs.export_mode }}
-          MERGE_IMAGES: ${{ inputs.merge_images }}
-          SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          DOCKER_IMAGES: ${{ steps.cfg.outputs.docker_images }}
+          PLATFORM: ${{ steps.cfg.outputs.platform }}
+          CUSTOM_PLATFORM: ${{ steps.cfg.outputs.custom_platform }}
+          OUTPUT_MODE: ${{ steps.cfg.outputs.output_mode }}
+          COMPRESSION: ${{ steps.cfg.outputs.compression }}
+          EXPORT_MODE: ${{ steps.cfg.outputs.export_mode }}
+          MERGE_IMAGES: ${{ steps.cfg.outputs.merge_images }}
+          SPLIT_SIZE_MB: ${{ steps.cfg.outputs.split_size_mb }}
+          RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
           WORKSPACE_ROOT: ${{ github.workspace }}
         run: |
           if [[ "$PLATFORM" == "custom" ]]; then
@@ -178,8 +375,23 @@ jobs:
           GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
         run: ./scripts/render_report.sh
 
+      - name: Generate SPDX SBOM(s)
+        if: ${{ steps.cfg.outputs.enable_sbom == 'true' }}
+        env:
+          META_DIR: build-meta
+          OUTPUT_DIR: dist
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          SBOM_TOOL: auto
+        run: ./scripts/generate_sbom.sh
+
+      - name: Attest build provenance (OIDC)
+        if: ${{ steps.cfg.outputs.can_attest == 'true' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
+
       - name: Publish GitHub Release
-        if: ${{ inputs.output_mode == 'release' }}
+        if: ${{ steps.cfg.outputs.output_mode == 'release' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.pkg.outputs.release_tag }}
@@ -190,20 +402,20 @@ jobs:
           fail_on_unmatched_files: true
 
       - name: Upload single artifact directly (no zip wrapper)
-        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' }}
+        if: ${{ steps.cfg.outputs.output_mode == 'artifact' && steps.pkg.outputs.file_count == '1' && steps.cfg.outputs.enable_sbom != 'true' }}
         uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.pkg.outputs.single_file_path }}
           archive: false
-          retention-days: ${{ inputs.artifact_retention_days }}
+          retention-days: ${{ steps.cfg.outputs.artifact_retention_days }}
           if-no-files-found: error
 
       - name: Upload multiple artifacts (zip without double compression)
-        if: ${{ inputs.output_mode == 'artifact' && steps.pkg.outputs.file_count != '1' }}
+        if: ${{ steps.cfg.outputs.output_mode == 'artifact' && (steps.pkg.outputs.file_count != '1' || steps.cfg.outputs.enable_sbom == 'true') }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pkg.outputs.artifact_name }}
           path: dist/*
           compression-level: 0
-          retention-days: ${{ inputs.artifact_retention_days }}
+          retention-days: ${{ steps.cfg.outputs.artifact_retention_days }}
           if-no-files-found: error

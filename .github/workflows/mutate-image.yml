@@ -1,0 +1,259 @@
+name: "🧬 Mutate Container Image (Daemonless crane)"
+run-name: "Mutate [${{ inputs.source_image }} -> ${{ inputs.target_image }} (${{ inputs.output_mode }})]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_image:
+        description: 'Source image reference (e.g. nginx:alpine)'
+        required: true
+        type: string
+      target_image:
+        description: 'Target image reference (e.g. ghcr.io/owner/nginx:custom)'
+        required: true
+        type: string
+      platform:
+        description: 'Target platform'
+        required: true
+        type: choice
+        default: 'linux/amd64'
+        options:
+          - 'linux/amd64'
+          - 'linux/arm64'
+          - 'linux/arm/v7'
+          - 'linux/arm/v6'
+          - 'linux/386'
+          - 'linux/riscv64'
+      env_vars:
+        description: 'Optional env vars (comma or newline separated KEY=VALUE, e.g. TZ=Asia/Shanghai)'
+        required: false
+        type: string
+        default: ''
+      labels:
+        description: 'Optional labels (comma or newline separated KEY=VALUE)'
+        required: false
+        type: string
+        default: ''
+      entrypoint:
+        description: 'Optional entrypoint override'
+        required: false
+        type: string
+        default: ''
+      cmd:
+        description: 'Optional cmd override'
+        required: false
+        type: string
+        default: ''
+      image_user:
+        description: 'Optional user override (e.g. 1000:1000 or nobody)'
+        required: false
+        type: string
+        default: ''
+      append_files_dir:
+        description: 'Optional workspace-relative directory packed into an appended tar layer'
+        required: false
+        type: string
+        default: ''
+      output_mode:
+        description: 'Delivery target: registry (zero tarball), release, or artifact'
+        required: true
+        type: choice
+        default: 'registry'
+        options:
+          - 'registry'
+          - 'release'
+          - 'artifact'
+  workflow_call:
+    inputs:
+      source_image:
+        description: 'Source image reference'
+        required: true
+        type: string
+      target_image:
+        description: 'Target image reference'
+        required: true
+        type: string
+      platform:
+        description: 'Target platform'
+        required: false
+        type: string
+        default: 'linux/amd64'
+      env_vars:
+        description: 'Optional env vars (KEY=VALUE)'
+        required: false
+        type: string
+        default: ''
+      labels:
+        description: 'Optional labels (KEY=VALUE)'
+        required: false
+        type: string
+        default: ''
+      entrypoint:
+        description: 'Optional entrypoint override'
+        required: false
+        type: string
+        default: ''
+      cmd:
+        description: 'Optional cmd override'
+        required: false
+        type: string
+        default: ''
+      workdir:
+        description: 'Optional workdir override'
+        required: false
+        type: string
+        default: ''
+      image_user:
+        description: 'Optional user override'
+        required: false
+        type: string
+        default: ''
+      append_files_dir:
+        description: 'Optional workspace-relative directory to append as a tar layer'
+        required: false
+        type: string
+        default: ''
+      output_mode:
+        description: 'Delivery target: registry, release, or artifact'
+        required: false
+        type: string
+        default: 'registry'
+      compression:
+        description: 'Archive compression format (gzip, zstd, none)'
+        required: false
+        type: string
+        default: 'gzip'
+      split_size_mb:
+        description: 'Split archive threshold in MiB (0 disables)'
+        required: false
+        type: string
+        default: '1900'
+    secrets:
+      DOCKER_REGISTRY:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+      TARGET_REGISTRY:
+        required: false
+      TARGET_USERNAME:
+        required: false
+      TARGET_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  mutate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install crane and compression tools
+        env:
+          OUTPUT_MODE: ${{ inputs.output_mode }}
+          COMPRESSION: ${{ inputs.compression || 'gzip' }}
+        run: |
+          set -euo pipefail
+          if ! command -v crane >/dev/null 2>&1; then
+            crane_version="v0.20.3"
+            tmp_crane="$(mktemp -d)"
+            curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${crane_version}/go-containerregistry_Linux_x86_64.tar.gz" \
+              -o "${tmp_crane}/crane.tar.gz"
+            tar -xzf "${tmp_crane}/crane.tar.gz" -C "${tmp_crane}" crane
+            sudo install -m 0755 "${tmp_crane}/crane" /usr/local/bin/crane
+            rm -rf "${tmp_crane}"
+          fi
+          crane version
+
+          if [[ "$OUTPUT_MODE" != "registry" ]]; then
+            pkgs=()
+            if [[ "$COMPRESSION" == "gzip" ]]; then
+              command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+            elif [[ "$COMPRESSION" == "zstd" ]]; then
+              command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+            fi
+            if (( ${#pkgs[@]} > 0 )); then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+            fi
+          fi
+
+      - name: Login to source registry (optional)
+        env:
+          DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'index.docker.io' }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            printf '%s' "$DOCKER_PASSWORD" | crane auth login "$DOCKER_REGISTRY" -u "$DOCKER_USERNAME" --password-stdin
+          fi
+
+      - name: Login to target registry
+        env:
+          TARGET_REGISTRY: ${{ secrets.TARGET_REGISTRY || vars.TARGET_REGISTRY || 'ghcr.io' }}
+          TARGET_USERNAME: ${{ secrets.TARGET_USERNAME || github.actor }}
+          TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD || github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TARGET_PASSWORD" | crane auth login "$TARGET_REGISTRY" -u "$TARGET_USERNAME" --password-stdin
+
+      - name: Mutate image with crane
+        id: mutate
+        env:
+          SOURCE_IMAGE: ${{ inputs.source_image }}
+          TARGET_IMAGE: ${{ inputs.target_image }}
+          PLATFORM: ${{ inputs.platform }}
+          ENV_VARS: ${{ inputs.env_vars }}
+          LABELS: ${{ inputs.labels }}
+          ENTRYPOINT: ${{ inputs.entrypoint }}
+          CMD: ${{ inputs.cmd }}
+          WORKDIR: ${{ inputs.workdir || '' }}
+          IMAGE_USER: ${{ inputs.image_user }}
+          APPEND_FILES_DIR: ${{ inputs.append_files_dir }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          OUTPUT_MODE: ${{ inputs.output_mode }}
+          COMPRESSION: ${{ inputs.compression || 'gzip' }}
+          SPLIT_SIZE_MB: ${{ inputs.split_size_mb || '1900' }}
+        run: ./scripts/mutate_image.sh
+
+      - name: Render report and checksums
+        if: ${{ inputs.output_mode == 'release' || inputs.output_mode == 'artifact' }}
+        env:
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
+        run: ./scripts/render_report.sh
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.output_mode == 'release' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.mutate.outputs.release_tag }}
+          name: ${{ steps.mutate.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Upload single artifact directly (no zip wrapper)
+        if: ${{ inputs.output_mode == 'artifact' && steps.mutate.outputs.file_count == '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.mutate.outputs.single_file_path }}
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload multiple artifacts (zip without double compression)
+        if: ${{ inputs.output_mode == 'artifact' && steps.mutate.outputs.file_count != '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.mutate.outputs.artifact_name }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

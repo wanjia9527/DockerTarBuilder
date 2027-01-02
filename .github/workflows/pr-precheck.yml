@@ -1,0 +1,105 @@
+name: "🔍 GitOps PR Precheck & Auto-Sync"
+
+on:
+  pull_request:
+    paths:
+      - 'watchlist.yml'
+      - 'examples/**'
+      - 'manifests/**'
+  push:
+    branches:
+      - master
+    paths:
+      - 'watchlist.yml'
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'Optional space/newline-separated manifest paths (defaults to watchlist.yml, examples/, manifests/)'
+        required: false
+        type: string
+        default: ''
+      live_inspect:
+        description: 'Run live skopeo manifest inspection on discovered images'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+  pull-requests: write
+
+jobs:
+  precheck:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install required CLI tools
+        env:
+          LIVE_INSPECT: ${{ inputs.live_inspect || 'false' }}
+        run: |
+          pkgs=()
+          command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+          command -v yq >/dev/null 2>&1 || pkgs+=(yq)
+          if [[ "$LIVE_INSPECT" == "true" ]]; then
+            command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Run manifest precheck
+        env:
+          PRECHECK_FILES: ${{ inputs.files || '' }}
+          LIVE_INSPECT: ${{ inputs.live_inspect || 'false' }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          META_DIR: ${{ runner.temp }}/dtb-precheck-meta
+        run: |
+          ./scripts/precheck_manifest.sh
+
+      - name: Post precheck comment on PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          META_DIR: ${{ runner.temp }}/dtb-precheck-meta
+        run: |
+          if [[ -f "${META_DIR}/precheck-summary.md" ]]; then
+            gh pr comment "$PR_NUMBER" --body-file "${META_DIR}/precheck-summary.md"
+          fi
+
+  auto_sync_watchlist:
+    if: github.event_name == 'push' && vars.AUTO_SYNC_ON_PUSH == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install skopeo, jq, and yq
+        run: |
+          pkgs=()
+          command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+          command -v yq >/dev/null 2>&1 || pkgs+=(yq)
+          command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Auto-sync watchlist on push
+        env:
+          WATCHLIST_FILE: watchlist.yml
+          TARGET_REGISTRY: ${{ secrets.TARGET_REGISTRY || 'ghcr.io' }}
+          TARGET_NAMESPACE: ${{ secrets.TARGET_NAMESPACE || github.repository_owner }}
+          TARGET_USERNAME: ${{ secrets.TARGET_USERNAME || github.actor }}
+          TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD || github.token }}
+          SOURCE_REGISTRY: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          SOURCE_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          META_DIR: ${{ runner.temp }}/dtb-watchlist-meta
+        run: |
+          ./scripts/run_watchlist.sh

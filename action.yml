@@ -1,0 +1,175 @@
+name: "DockerTarBuilder"
+description: "Package multi-arch Docker/OCI offline tar archives or mirror container images across registries."
+author: "wanjia9527"
+
+branding:
+  icon: "package"
+  color: "blue"
+
+inputs:
+  mode:
+    description: 'Execution mode: "package" (offline image archives) or "sync" (mirror images to a registry)'
+    required: false
+    default: 'package'
+  docker_images:
+    description: 'Docker image(s), comma/newline/中文逗号 separated, src=>dst retag, file:..., or url:https://...'
+    required: true
+  platform:
+    description: 'Target platform(s), e.g. linux/amd64, linux/amd64,linux/arm64 (or "all" when mode=sync)'
+    required: false
+    default: 'linux/amd64'
+  compression:
+    description: 'Archive compression format when mode=package: gzip, zstd, or none'
+    required: false
+    default: 'gzip'
+  export_mode:
+    description: 'Export engine & archive format when mode=package: docker, skopeo-docker-archive, or skopeo-oci-archive'
+    required: false
+    default: 'docker'
+  merge_images:
+    description: 'Save multiple images into a single archive when mode=package (true or false)'
+    required: false
+    default: 'false'
+  split_size_mb:
+    description: 'Split archives larger than N MiB when mode=package (0 disables splitting)'
+    required: false
+    default: '1900'
+  output_dir:
+    description: 'Directory where packaged offline archives are written when mode=package'
+    required: false
+    default: './dist'
+  target_registry:
+    description: 'Destination registry hostname when mode=sync (e.g. ghcr.io or registry.example.com)'
+    required: false
+    default: 'ghcr.io'
+  target_namespace:
+    description: 'Destination registry namespace/owner when mode=sync (defaults to github.repository_owner)'
+    required: false
+    default: ''
+
+outputs:
+  file_count:
+    description: 'Number of deliverable archive files produced (0 in sync mode)'
+    value: ${{ steps.execute.outputs.file_count }}
+  single_file_path:
+    description: 'Path to the single archive file when file_count == 1'
+    value: ${{ steps.execute.outputs.single_file_path }}
+  release_tag:
+    description: 'Computed release tag for packaged archives'
+    value: ${{ steps.execute.outputs.release_tag }}
+  output_dir:
+    description: 'Resolved output directory path'
+    value: ${{ steps.execute.outputs.output_dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure required CLI tools are installed
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_COMPRESSION: ${{ inputs.compression }}
+        INPUT_EXPORT_MODE: ${{ inputs.export_mode }}
+      run: |
+        set -euo pipefail
+        pkgs=()
+        command -v jq >/dev/null 2>&1 || pkgs+=(jq)
+        if [[ "$INPUT_MODE" == "sync" ]]; then
+          command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+        elif [[ "$INPUT_MODE" == "package" ]]; then
+          if [[ "$INPUT_COMPRESSION" == "gzip" ]]; then
+            command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+          elif [[ "$INPUT_COMPRESSION" == "zstd" ]]; then
+            command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          fi
+          if [[ "$INPUT_EXPORT_MODE" != "docker" ]]; then
+            command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          fi
+        fi
+        if (( ${#pkgs[@]} > 0 )) && command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        fi
+
+    - name: Run DockerTarBuilder package or sync
+      id: execute
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CALLER_WORKSPACE: ${{ github.workspace }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        GH_ACTOR: ${{ github.actor }}
+        GH_TOKEN_VAL: ${{ github.token }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_DOCKER_IMAGES: ${{ inputs.docker_images }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_COMPRESSION: ${{ inputs.compression }}
+        INPUT_EXPORT_MODE: ${{ inputs.export_mode }}
+        INPUT_MERGE_IMAGES: ${{ inputs.merge_images }}
+        INPUT_SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output_dir }}
+        INPUT_TARGET_REGISTRY: ${{ inputs.target_registry }}
+        INPUT_TARGET_NAMESPACE: ${{ inputs.target_namespace }}
+      run: |
+        set -euo pipefail
+        export WORKSPACE_ROOT="${WORKSPACE_ROOT:-$CALLER_WORKSPACE}"
+        resolved_output_dir="${INPUT_OUTPUT_DIR:-./dist}"
+        temp_meta=""
+        if [[ -z "${META_DIR-}" ]]; then
+          temp_meta="$(mktemp -d "${RUNNER_TEMP:-/tmp}/dtb-meta.XXXXXX")"
+          export META_DIR="$temp_meta"
+          trap 'rm -rf "$temp_meta"' EXIT
+        fi
+
+        case "$INPUT_MODE" in
+          package)
+            case "$INPUT_EXPORT_MODE" in
+              docker)
+                export EXPORT_ENGINE="docker"
+                export ARCHIVE_FORMAT="docker-archive"
+                ;;
+              skopeo-docker-archive)
+                export EXPORT_ENGINE="skopeo"
+                export ARCHIVE_FORMAT="docker-archive"
+                ;;
+              skopeo-oci-archive)
+                export EXPORT_ENGINE="skopeo"
+                export ARCHIVE_FORMAT="oci-archive"
+                ;;
+              *)
+                printf 'Error: unsupported export_mode: %s\n' "$INPUT_EXPORT_MODE" >&2
+                exit 1
+                ;;
+            esac
+            export DOCKER_IMAGES="$INPUT_DOCKER_IMAGES"
+            export PLATFORMS="$INPUT_PLATFORM"
+            export COMPRESSION="$INPUT_COMPRESSION"
+            export MERGE_IMAGES="$INPUT_MERGE_IMAGES"
+            export SPLIT_SIZE_MB="$INPUT_SPLIT_SIZE_MB"
+            export OUTPUT_DIR="$resolved_output_dir"
+            "${ACTION_PATH}/scripts/package_images.sh"
+            "${ACTION_PATH}/scripts/render_report.sh"
+            printf 'output_dir=%s\n' "$resolved_output_dir" >> "$GITHUB_OUTPUT"
+            ;;
+          sync)
+            export DOCKER_IMAGES="$INPUT_DOCKER_IMAGES"
+            export PLATFORM="${INPUT_PLATFORM:-all}"
+            export TARGET_REGISTRY="${INPUT_TARGET_REGISTRY:-ghcr.io}"
+            export TARGET_NAMESPACE="${INPUT_TARGET_NAMESPACE:-$REPO_OWNER}"
+            if [[ "$TARGET_REGISTRY" == "ghcr.io" && -z "${TARGET_PASSWORD-}" ]]; then
+              export TARGET_USERNAME="${TARGET_USERNAME:-$GH_ACTOR}"
+              export TARGET_PASSWORD="$GH_TOKEN_VAL"
+            fi
+            "${ACTION_PATH}/scripts/sync_registry.sh"
+            {
+              printf 'file_count=0\n'
+              printf 'single_file_path=\n'
+              printf 'release_tag=\n'
+              printf 'output_dir=%s\n' "$resolved_output_dir"
+            } >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            printf 'Error: unsupported mode: %s (expected package or sync).\n' "$INPUT_MODE" >&2
+            exit 1
+            ;;
+        esac

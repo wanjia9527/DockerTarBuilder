@@ -1,0 +1,198 @@
+name: "📦 Build Full-Stack Offline Bundle (Compose / Helm)"
+run-name: "Stack Bundle [${{ inputs.platform }} -> ${{ inputs.output_mode }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      stack_source:
+        description: 'Stack source: file:<compose.yml>, url:https://..., inline:<yaml|base64:...>, or helm:...'
+        required: true
+        type: string
+        default: 'file:examples/docker-compose.yml'
+      platform:
+        description: 'Target platform (e.g. linux/amd64, linux/arm64)'
+        required: true
+        type: string
+        default: 'linux/amd64'
+      output_mode:
+        description: 'Delivery target: release or artifact'
+        required: true
+        type: choice
+        default: 'release'
+        options:
+          - 'release'
+          - 'artifact'
+      compression:
+        description: 'Archive compression format'
+        required: true
+        type: choice
+        default: 'gzip'
+        options:
+          - 'gzip'
+          - 'zstd'
+          - 'none'
+      export_mode:
+        description: 'Archive export format'
+        required: true
+        type: choice
+        default: 'docker-archive'
+        options:
+          - 'docker-archive'
+          - 'oci-archive'
+      merge_images:
+        description: 'Merge all stack images into a single archive (docker-archive only)'
+        required: false
+        type: boolean
+        default: false
+      image_rewrite_prefix:
+        description: 'Optional private registry/namespace prefix (e.g. harbor.local/offline)'
+        required: false
+        type: string
+        default: ''
+      split_size_mb:
+        description: 'Auto-split archives larger than this size in MiB (0 to disable)'
+        required: false
+        type: string
+        default: '1900'
+      release_tag:
+        description: 'Optional GitHub Release tag override'
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      stack_source:
+        required: true
+        type: string
+      platform:
+        required: false
+        type: string
+        default: 'linux/amd64'
+      output_mode:
+        required: false
+        type: string
+        default: 'release'
+      compression:
+        required: false
+        type: string
+        default: 'gzip'
+      export_mode:
+        required: false
+        type: string
+        default: 'docker-archive'
+      merge_images:
+        required: false
+        type: boolean
+        default: false
+      image_rewrite_prefix:
+        required: false
+        type: string
+        default: ''
+      split_size_mb:
+        required: false
+        type: string
+        default: '1900'
+      release_tag:
+        required: false
+        type: string
+        default: ''
+    secrets:
+      DOCKER_REGISTRY:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  bundle_stack:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        run: ./scripts/free_disk_space.sh
+
+      - name: Install required tools
+        env:
+          COMPRESSION: ${{ inputs.compression }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+          STACK_SOURCE: ${{ inputs.stack_source }}
+        run: |
+          pkgs=()
+          if [[ "$COMPRESSION" == "gzip" ]]; then
+            command -v pigz >/dev/null 2>&1 || pkgs+=(pigz)
+          elif [[ "$COMPRESSION" == "zstd" ]]; then
+            command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          fi
+          if [[ "$EXPORT_MODE" == "oci-archive" ]]; then
+            command -v skopeo >/dev/null 2>&1 || pkgs+=(skopeo)
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          if [[ "$STACK_SOURCE" == helm:* ]] && ! command -v helm >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+
+      - name: Check optional registry credentials
+        id: docker_creds
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ -n "$DOCKER_USERNAME" && -n "$DOCKER_PASSWORD" ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'enabled=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Login to source registry (optional)
+        if: ${{ steps.docker_creds.outputs.enabled == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY || vars.DOCKER_REGISTRY || 'docker.io' }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build offline stack bundle
+        id: pkg
+        env:
+          STACK_SOURCE: ${{ inputs.stack_source }}
+          PLATFORMS: ${{ inputs.platform }}
+          OUTPUT_MODE: ${{ inputs.output_mode }}
+          COMPRESSION: ${{ inputs.compression }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+          MERGE_IMAGES: ${{ inputs.merge_images }}
+          IMAGE_REWRITE_PREFIX: ${{ inputs.image_rewrite_prefix }}
+          SPLIT_SIZE_MB: ${{ inputs.split_size_mb }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+          GH_PROXY_PREFIX: ${{ vars.GH_PROXY_PREFIX }}
+        run: ./scripts/bundle_compose.sh
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.output_mode == 'release' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.pkg.outputs.release_tag }}
+          name: ${{ steps.pkg.outputs.release_name }}
+          body_path: build-meta/release-body.md
+          files: dist/*
+          overwrite_files: true
+          fail_on_unmatched_files: true
+
+      - name: Upload bundle artifact
+        if: ${{ inputs.output_mode == 'artifact' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
